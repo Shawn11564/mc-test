@@ -20,8 +20,13 @@ public final class DevFixture implements McTestStateProvider, McTestFixtureProvi
         return switch (query) {
             case "dev.build" -> BUILD;
             case "dev.notes" -> NOTES.get();
+            case "dev.worth" -> worth(10);
             default -> throw new IllegalArgumentException("unknown query " + query);
         };
+    }
+
+    private static int worth(int n) {
+        return n * 2;
     }
 
     @Override

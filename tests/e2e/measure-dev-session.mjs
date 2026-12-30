@@ -3,12 +3,14 @@
  * Time from an edit to a verified result, for a real project: a fresh `mc-test run` against a
  * dev session's server restart. Every round makes one new edit per way, so each result proves
  * its own build, and the ways alternate so a warming Gradle or disk favors neither.
+ * With `--hot-swap` (the target needs `dev.hotSwap`) a third way loads the edit into the running
+ * JVM; a round that restarted instead ends the measurement.
  *
  * Run it in a DISPOSABLE COPY of the project: it edits a source file and puts it back at the end.
  *
  *   cd <project copy> && node <mc-test>/tests/e2e/measure-dev-session.mjs --target <id> \
  *     --build "./gradlew shadowJar" --file <source> --text "<text in it that a check asserts>" \
- *     --check <step file that asserts the text> [--rounds 5] [--matrix mc-test.yml]
+ *     --check <step file that asserts the text> [--rounds 5] [--matrix mc-test.yml] [--hot-swap]
  *
  * Writes medians and every sample to `.mc-test/measure-dev-session.json`.
  */
@@ -25,6 +27,7 @@ const arg = (name, fallback) => {
   return fallback;
 };
 const [target, build, file, text, check] = ["target", "build", "file", "text", "check"].map((n) => arg(n));
+const hotSwap = process.argv.includes("--hot-swap");
 const rounds = Number(arg("rounds", "5"));
 const where = ["--target", target, "--matrix", arg("matrix", "mc-test.yml")];
 const [source, steps] = [readFileSync(file, "utf8"), readFileSync(check, "utf8")];
@@ -38,7 +41,7 @@ function sh(argv, shell = false) {
   return { ms: Date.now() - t, out: r.stdout };
 }
 /** A check, tried again when it fails: only a passing one is timed, and every failure is reported. */
-const failed = { fresh: 0, session: 0 };
+const failed = { fresh: 0, session: 0, "hot swap": 0 };
 function passing(way, argv) {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -64,7 +67,7 @@ function caseParts(out) {
   return { all: ms, parts: { join: join1, "setup and checks": ms - join1 } };
 }
 
-const samples = { fresh: [], session: [] };
+const samples = { fresh: [], session: [], ...(hotSwap ? { "hot swap": [] } : {}) };
 sh(["dev", "start", ...where, "--session", "measure"]);
 try {
   for (let i = 1; i <= rounds; i++) {
@@ -75,13 +78,16 @@ try {
     const freshCase = caseParts(out);
     samples.fresh.push({ total: built.ms + run.ms, build: built.ms, "server and overhead": run.ms - freshCase.all, ...freshCase.parts });
 
-    edit(`session ${i}`);
-    const applied = sh(["dev", "apply", "--session", "measure", "--build", build]);
-    const test = passing("session", ["dev", "test", edited, "--session", "measure", "--out", out, "--events", EVENTS]);
-    const { parts } = JSON.parse(sh(["dev", "status", "--json", "--session", "measure"]).out).timings.filter((t) => t.op === "apply").at(-1);
-    const live = caseParts(out);
-    samples.session.push({ total: applied.ms + test.ms, build: parts.build, "server and overhead": applied.ms + test.ms - parts.build - live.all, ...live.parts, ...parts, build: parts.build });
-    console.log(`round ${i}: fresh ${(samples.fresh.at(-1).total / 1000).toFixed(1)}s, session ${(samples.session.at(-1).total / 1000).toFixed(1)}s`);
+    for (const way of hotSwap ? ["session", "hot swap"] : ["session"]) {
+      edit(`${way} ${i}`);
+      const applied = sh(["dev", "apply", "--session", "measure", "--build", build, ...(way === "session" ? ["--restart"] : [])]);
+      if ((way === "hot swap") !== applied.out.includes("Hot-swapped")) throw new Error(`not what ${way} measures:\n${applied.out}`);
+      const test = passing(way, ["dev", "test", edited, "--session", "measure", "--out", out, "--events", EVENTS]);
+      const { parts } = JSON.parse(sh(["dev", "status", "--json", "--session", "measure"]).out).timings.filter((t) => t.op === "apply" || t.op === "hot-swap").at(-1);
+      const live = caseParts(out);
+      samples[way].push({ total: applied.ms + test.ms, "server and overhead": applied.ms + test.ms - parts.build - live.all, ...live.parts, ...parts });
+    }
+    console.log(`round ${i}: ${Object.entries(samples).map(([way, list]) => `${way} ${(list.at(-1).total / 1000).toFixed(1)}s`).join(", ")}`);
   }
   // The same check again without an edit, which is what most of a working hour is.
   samples["repeat fresh"] = [];

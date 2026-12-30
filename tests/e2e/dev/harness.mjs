@@ -4,7 +4,7 @@
  *
  * Prereqs (once per checkout):
  *   npm run build
- *   (cd agents && ./gradlew :core:publishToMavenLocal :server-bukkit:jar)
+ *   (cd agents && ./gradlew :core:publishToMavenLocal :server-bukkit:jar :hotswap:jar)
  *   (cd gradle-plugin && ./gradlew publishToMavenLocal)
  *   client lanes: (cd agents/client-<loader> && ./gradlew build)
  *   modded-server lanes: (cd agents/server-<loader> && ./gradlew build)
@@ -15,7 +15,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { connect } from "node:net";
 import { basename, join, resolve } from "node:path";
 
-const CLI = "packages/runner/dist/cli.js";
+export const CLI = "packages/runner/dist/cli.js";
 export const REGIONS = "examples/regions/regions.mctest.yml";
 export const CLIENT_GUI = "examples/regions/regions.clientgui.mctest.yml";
 
@@ -54,9 +54,10 @@ const FABRIC_API = { modrinth: { project: "fabric-api", loader: "fabric", gameVe
 /**
  * One lane: `name` is its session, its scratch dir and its label. A `client` lane renders that
  * loader's client. `modded` puts the fixture mod (dev/server-mod) on that loader's own server, and
- * on the client if there is one; otherwise the server is Paper with the regions plugin.
+ * on the client if there is one; otherwise the server is Paper with the regions plugin, or the
+ * `combat` one. `hotSwap` is the target's `dev.hotSwap`.
  */
-export function lane(name, { client = false, loader = client ? "fabric" : "paper", modded = false, driver, mc = LOADERS[loader].mc } = {}) {
+export function lane(name, { client = false, loader = client ? "fabric" : "paper", modded = false, combat = false, hotSwap, driver, mc = LOADERS[loader].mc } = {}) {
   const dir = join(".mc-test", "dev-e2e", name);
   rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   mkdirSync(dir, { recursive: true });
@@ -68,6 +69,10 @@ export function lane(name, { client = false, loader = client ? "fabric" : "paper
       filter: (path) => !/[\\/](build|target|\.gradle|run|\.mc-test)$/.test(path),
     });
   }
+  if (combat) {
+    rmSync(join(dir, "plugin"), { recursive: true });
+    cpSync("tests/e2e/dev/combat", join(dir, "plugin"), { recursive: true });
+  }
   const pluginJar = `${dir}/plugin-gradle/build/libs/regions-plugin-gradle.jar`;
   const modJar = modded ? `${dir}/server-mod/out/devfixture.jar` : `${dir}/${modPart}/build/libs/openregions-${loader}.jar`;
   const gradle = (part, task) => `bash -c "cd ${dir.replaceAll("\\", "/")}/${part} && bash ./gradlew -q ${task}"`;
@@ -78,6 +83,8 @@ export function lane(name, { client = false, loader = client ? "fabric" : "paper
   const mods = [{ path: modJar, as: "sut.jar" }, ...(loader === "fabric" && modded ? [FABRIC_API] : [])];
   const probes = modded
     ? [{ query: "dev.notes" }]
+    : combat
+    ? ["handled", "eventDamage", "healthLost", "targetName"].map((name) => ({ query: `combat.${name}`, plugin: "DevCombat" }))
     : [{ query: "regions.count", plugin: "OpenRegions" }, { query: "regions.active", plugin: "OpenRegions" }];
   // JSON is YAML.
   writeFileSync(
@@ -97,7 +104,13 @@ export function lane(name, { client = false, loader = client ? "fabric" : "paper
           ...(modded || client ? { mods } : {}),
           ...(client ? { display: "xvfb", ...(modded ? { clientMods: mods } : {}) } : {}),
           agents: [...(client ? [`client-${loader}`] : []), modded ? `server-${loader}` : "server-bukkit"],
-          dev: { build, probes, ...(modded ? { reset: [{ fixture: "dev.clearNotes" }] } : {}) },
+          dev: {
+            build,
+            probes,
+            ...(modded || combat ? { reset: [{ fixture: modded ? "dev.clearNotes" : "combat.clear" }] } : {}),
+            sources: modded ? [`${dir}/server-mod/src`] : [`${dir}/plugin/src`, `${dir}/${modPart}/src`],
+            ...(hotSwap ? { hotSwap } : {}),
+          },
         },
       ],
     }),
@@ -120,6 +133,15 @@ export function lane(name, { client = false, loader = client ? "fabric" : "paper
     pluginJar,
     modJar,
     dev,
+    matrix,
+    buildCommand: build,
+    combatSource: (file) => `${dir}/plugin/src/main/${file.endsWith(".java") ? "java/com/example/combat" : "resources"}/${file}`,
+    /** An ordinary run of the same check: its own boot, from nothing. */
+    fresh: (file) => {
+      const t = Date.now();
+      const r = spawnSync(process.execPath, [CLI, "run", file, "--target", name, "--matrix", matrix, "--out", `${dir}/fresh-report`], { encoding: "utf8", maxBuffer: 64 << 20, env: { ...process.env, MC_TEST_RENDERED_LOADERS: "forge,neoforge" } });
+      return { exit: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`, ms: Date.now() - t };
+    },
     pluginSource: `${dir}/plugin/src/main/java/com/example/openregions/OpenRegionsPlugin.java`,
     modSource: modded
       ? `${dir}/server-mod/src/devfixture/DevFixture.java`

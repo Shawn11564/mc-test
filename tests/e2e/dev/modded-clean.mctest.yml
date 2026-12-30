@@ -2,4 +2,5 @@
 name: dev-modded-clean
 steps:
   - assertPluginState: { query: "dev.notes", expect: { equals: 0 }, requires: { pluginState: true } }
+  - assertPluginState: { query: "dev.worth", expect: { equals: 20 }, requires: { pluginState: true } }
   - assertPluginState: { query: "dev.build", expect: { equals: "one" }, requires: { pluginState: true } }

@@ -1,0 +1,18 @@
+# Everything tests/e2e/dev/combat does, checked at once: a lane edits one part and changes its line here.
+name: dev-combat
+requires: { command: true, containerGui: true }
+steps:
+  - join: { username: Tester }
+  - waitForChat: { contains: "Welcome one", timeoutMs: 5000 }
+  - assertPluginState: { requires: { pluginState: true }, plugin: "DevCombat", query: "combat.enabledAs", expect: { equals: "enabled one" } }
+  - assertPluginState: { requires: { pluginState: true }, plugin: "DevCombat", query: "combat.reward", expect: { equals: 5 } }
+  - assertPluginState: { requires: { pluginState: true }, plugin: "DevCombat", query: "combat.bonus", expect: { equals: 7 } }
+  - command: "hit"
+  - waitForPluginState: { requires: { pluginState: true }, plugin: "DevCombat", query: "combat.handled", expect: { equals: 1 }, timeoutMs: 5000 }
+  - assertPluginState: { requires: { pluginState: true }, plugin: "DevCombat", query: "combat.eventDamage", expect: { equals: 20 } }
+  - assertPluginState: { requires: { pluginState: true }, plugin: "DevCombat", query: "combat.healthLost", expect: { equals: 20 } }
+  - assertPluginState: { requires: { pluginState: true }, plugin: "DevCombat", query: "combat.targetName", expect: { equals: "Dummy one" } }
+  - command: "kit"
+  - waitForScreen: { titleContains: "Kit" }
+  - click: { label: "Kit sword" }
+  - assertPluginState: { requires: { pluginState: true }, plugin: "DevCombat", query: "combat.handled", expect: { equals: 1 } }
