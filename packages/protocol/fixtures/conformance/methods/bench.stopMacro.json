@@ -1,0 +1,54 @@
+{
+  "method": "bench.stopMacro",
+  "description": "End a running macro as /macro stop would (the open step ends stopped, then the run). How the runner keeps an unattended run from hanging.",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 42,
+    "method": "bench.stopMacro",
+    "params": {
+      "sessionId": "s_srv_01",
+      "runId": "mr_1a2b3c4d"
+    }
+  },
+  "responses": [
+    {
+      "name": "success",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "result": {
+          "ok": true,
+          "runId": "mr_1a2b3c4d",
+          "stopped": true
+        }
+      }
+    },
+    {
+      "name": "alreadyFinished",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "result": {
+          "ok": true,
+          "runId": "mr_1a2b3c4d",
+          "stopped": false
+        }
+      }
+    },
+    {
+      "name": "unknownRun",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "error": {
+          "code": -32602,
+          "message": "bench.stopMacro: no macro run mr_00000000",
+          "data": {
+            "reason": "invalidParams",
+            "retryable": false
+          }
+        }
+      }
+    }
+  ]
+}

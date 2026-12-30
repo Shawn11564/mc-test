@@ -28,6 +28,8 @@ export const METHOD_NAMES = [
   "world.leave",
   "world.sendChat",
   "world.runCommand",
+  "world.suggestCommands",
+  "world.getPlayerView",
   "world.waitForChat",
   // world interaction (acting as the player)
   "world.useBlock",
@@ -58,6 +60,10 @@ export const METHOD_NAMES = [
   "player.act",
   "player.list",
   "player.menu",
+  // bench (saved macros, judged by the runner)
+  "bench.runMacro",
+  "bench.stopMacro",
+  "bench.continueMacro",
 ] as const;
 
 export type MethodName = (typeof METHOD_NAMES)[number];
@@ -68,6 +74,9 @@ export const EVENT_NAMES = [
   "event.screenChanged",
   "event.log",
   "event.disconnected",
+  "event.macroStart",
+  "event.macroStep",
+  "event.macroEnd",
 ] as const;
 
 export type EventName = (typeof EVENT_NAMES)[number];
@@ -85,6 +94,8 @@ export interface MctpMethods {
   "world.leave": { params: M.WorldLeaveParams; result: M.WorldLeaveResult };
   "world.sendChat": { params: M.WorldSendChatParams; result: M.WorldSendChatResult };
   "world.runCommand": { params: M.WorldRunCommandParams; result: M.WorldRunCommandResult };
+  "world.suggestCommands": { params: M.WorldSuggestCommandsParams; result: M.WorldSuggestCommandsResult };
+  "world.getPlayerView": { params: M.WorldGetPlayerViewParams; result: M.WorldGetPlayerViewResult };
   "world.waitForChat": { params: M.WorldWaitForChatParams; result: M.WorldWaitForChatResult };
   "world.useBlock": { params: M.WorldUseBlockParams; result: M.WorldUseBlockResult };
   "world.attackBlock": { params: M.WorldAttackBlockParams; result: M.WorldAttackBlockResult };
@@ -117,6 +128,9 @@ export interface MctpMethods {
   "player.act": { params: M.PlayerActParams; result: M.PlayerActResult };
   "player.list": { params: M.PlayerListParams; result: M.PlayerListResult };
   "player.menu": { params: M.PlayerMenuParams; result: M.PlayerMenuResult };
+  "bench.runMacro": { params: M.BenchRunMacroParams; result: M.BenchRunMacroResult };
+  "bench.stopMacro": { params: M.BenchStopMacroParams; result: M.BenchStopMacroResult };
+  "bench.continueMacro": { params: M.BenchContinueMacroParams; result: M.BenchContinueMacroResult };
 }
 
 /** Params type for a given method. */
@@ -130,6 +144,9 @@ export interface MctpEvents {
   "event.screenChanged": { params: M.EventScreenChangedParams; data: M.EventScreenChangedData };
   "event.log": { params: M.EventLogParams; data: M.EventLogData };
   "event.disconnected": { params: M.EventDisconnectedParams; data: M.EventDisconnectedData };
+  "event.macroStart": { params: M.EventMacroStartParams; data: M.EventMacroStartData };
+  "event.macroStep": { params: M.EventMacroStepParams; data: M.EventMacroStepData };
+  "event.macroEnd": { params: M.EventMacroEndParams; data: M.EventMacroEndData };
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +170,8 @@ export const METHOD_SCHEMAS: Record<MethodName, MethodSchemaEntry> = {
   "world.leave": { params: M.WorldLeaveParams, result: M.WorldLeaveResult, paramsOptional: false },
   "world.sendChat": { params: M.WorldSendChatParams, result: M.WorldSendChatResult, paramsOptional: false },
   "world.runCommand": { params: M.WorldRunCommandParams, result: M.WorldRunCommandResult, paramsOptional: false },
+  "world.suggestCommands": { params: M.WorldSuggestCommandsParams, result: M.WorldSuggestCommandsResult, paramsOptional: false },
+  "world.getPlayerView": { params: M.WorldGetPlayerViewParams, result: M.WorldGetPlayerViewResult, paramsOptional: false },
   "world.waitForChat": { params: M.WorldWaitForChatParams, result: M.WorldWaitForChatResult, paramsOptional: false },
   "world.useBlock": { params: M.WorldUseBlockParams, result: M.WorldUseBlockResult, paramsOptional: false },
   "world.attackBlock": { params: M.WorldAttackBlockParams, result: M.WorldAttackBlockResult, paramsOptional: false },
@@ -179,6 +198,9 @@ export const METHOD_SCHEMAS: Record<MethodName, MethodSchemaEntry> = {
   "player.act": { params: M.PlayerActParams, result: M.PlayerActResult, paramsOptional: false },
   "player.list": { params: M.PlayerListParams, result: M.PlayerListResult, paramsOptional: false },
   "player.menu": { params: M.PlayerMenuParams, result: M.PlayerMenuResult, paramsOptional: false },
+  "bench.runMacro": { params: M.BenchRunMacroParams, result: M.BenchRunMacroResult, paramsOptional: false },
+  "bench.stopMacro": { params: M.BenchStopMacroParams, result: M.BenchStopMacroResult, paramsOptional: false },
+  "bench.continueMacro": { params: M.BenchContinueMacroParams, result: M.BenchContinueMacroResult, paramsOptional: false },
 };
 
 export interface EventSchemaEntry {
@@ -192,6 +214,9 @@ export const EVENT_SCHEMAS: Record<EventName, EventSchemaEntry> = {
   "event.screenChanged": { params: M.EventScreenChangedParams, data: M.EventScreenChangedData },
   "event.log": { params: M.EventLogParams, data: M.EventLogData },
   "event.disconnected": { params: M.EventDisconnectedParams, data: M.EventDisconnectedData },
+  "event.macroStart": { params: M.EventMacroStartParams, data: M.EventMacroStartData },
+  "event.macroStep": { params: M.EventMacroStepParams, data: M.EventMacroStepData },
+  "event.macroEnd": { params: M.EventMacroEndParams, data: M.EventMacroEndData },
 };
 
 // ---------------------------------------------------------------------------

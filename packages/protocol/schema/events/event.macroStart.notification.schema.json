@@ -1,0 +1,84 @@
+{
+  "additionalProperties": false,
+  "description": "MCTP notification: event.macroStart",
+  "type": "object",
+  "required": [
+    "jsonrpc",
+    "method",
+    "params"
+  ],
+  "properties": {
+    "jsonrpc": {
+      "const": "2.0",
+      "type": "string"
+    },
+    "method": {
+      "const": "event.macroStart",
+      "type": "string"
+    },
+    "params": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "data"
+      ],
+      "properties": {
+        "sessionId": {
+          "description": "Opaque session token from session.create.",
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "tsMs": {
+          "type": "number"
+        },
+        "data": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "runId",
+            "macro",
+            "args",
+            "title",
+            "who",
+            "startedBy",
+            "where"
+          ],
+          "properties": {
+            "runId": {
+              "type": "string"
+            },
+            "macro": {
+              "type": "string"
+            },
+            "args": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "who": {
+              "type": "string"
+            },
+            "startedBy": {
+              "anyOf": [
+                {
+                  "const": "mctp",
+                  "type": "string"
+                },
+                {
+                  "const": "command",
+                  "type": "string"
+                }
+              ]
+            },
+            "where": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

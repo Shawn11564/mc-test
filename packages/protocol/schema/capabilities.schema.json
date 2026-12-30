@@ -9,6 +9,9 @@
     "command": {
       "type": "boolean"
     },
+    "playerDiscovery": {
+      "type": "boolean"
+    },
     "containerGui": {
       "type": "boolean"
     },
@@ -43,6 +46,9 @@
       "type": "boolean"
     },
     "testIdTags": {
+      "type": "boolean"
+    },
+    "benchMacros": {
       "type": "boolean"
     },
     "loader": {

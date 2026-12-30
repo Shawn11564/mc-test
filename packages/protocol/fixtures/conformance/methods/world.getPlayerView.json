@@ -1,0 +1,8 @@
+{
+  "method": "world.getPlayerView",
+  "description": "Read the joined player's live position, inventory and bounded chat history.",
+  "request": { "jsonrpc": "2.0", "id": 11, "method": "world.getPlayerView", "params": { "sessionId": "s_ui_01" } },
+  "responses": [
+    { "name": "success", "envelope": { "jsonrpc": "2.0", "id": 11, "result": { "ok": true, "position": { "x": 0, "y": 64, "z": 0 }, "inventory": [{ "type": "stone", "count": 2 }], "chat": [{ "seq": 0, "text": "Faction created" }] } } }
+  ]
+}

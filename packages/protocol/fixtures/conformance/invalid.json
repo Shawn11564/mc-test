@@ -54,6 +54,24 @@
       "schemaRef": "notification:event.chat",
       "why": "notifications must not carry an id",
       "data": { "jsonrpc": "2.0", "id": 1, "method": "event.chat", "params": { "sessionId": "s_ui_01", "data": { "text": "hi" } } }
+    },
+    {
+      "name": "macroStep-unknown-phase",
+      "schemaRef": "notification:event.macroStep",
+      "why": "phase is start|end: a step event is one or the other",
+      "data": { "jsonrpc": "2.0", "method": "event.macroStep", "params": { "data": { "runId": "mr_1", "seq": 1, "phase": "middle", "depth": 0, "kind": "command", "text": "/x", "where": "t.macro:2" } } }
+    },
+    {
+      "name": "macroStep-check-without-told",
+      "schemaRef": "notification:event.macroStep",
+      "why": "a check carries its evidence window: without told the runner has nothing to judge",
+      "data": { "jsonrpc": "2.0", "method": "event.macroStep", "params": { "data": { "runId": "mr_1", "seq": 2, "phase": "end", "status": "observed", "check": { "who": "Bob", "text": "hi", "negate": false, "windowMs": 5000, "closedBy": "match", "hint": "pass" } } } }
+    },
+    {
+      "name": "runMacro-missing-name",
+      "schemaRef": "request:bench.runMacro",
+      "why": "name is required",
+      "data": { "jsonrpc": "2.0", "id": 40, "method": "bench.runMacro", "params": { "sessionId": "s_srv_01", "args": "Bob" } }
     }
   ]
 }

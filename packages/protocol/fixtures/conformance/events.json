@@ -55,6 +55,56 @@
           "data": { "reason": "server stopped", "code": 1006, "graceful": false }
         }
       }
+    },
+    {
+      "event": "event.macroStart",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "method": "event.macroStart",
+        "params": {
+          "sessionId": "s_srv_01",
+          "tsMs": 1760640000000,
+          "data": { "runId": "mr_1a2b3c4d", "macro": "member.leader-only", "args": "Bob", "title": "member.leader-only who=Bob", "who": "Alice", "startedBy": "mctp", "where": "orgchecks.macro:19" }
+        }
+      }
+    },
+    {
+      "event": "event.macroStep",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "method": "event.macroStep",
+        "params": {
+          "sessionId": "s_srv_01",
+          "tsMs": 1760640000050,
+          "data": { "runId": "mr_1a2b3c4d", "seq": 1, "phase": "start", "depth": 0, "kind": "command", "text": "-/actor Bob cmd faction flag set", "where": "orgchecks.macro:21" }
+        }
+      }
+    },
+    {
+      "event": "event.macroStep",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "method": "event.macroStep",
+        "params": {
+          "tsMs": 1760640000400,
+          "data": {
+            "runId": "mr_9c8d7e6f", "seq": 2, "phase": "end", "status": "observed",
+            "check": { "who": "Bob", "text": "Only the faction leader can do that", "negate": false, "windowMs": 5000, "closedBy": "match", "hint": "pass", "told": [{ "seq": 41, "text": "§cOnly the faction leader can do that." }] }
+          }
+        }
+      }
+    },
+    {
+      "event": "event.macroEnd",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "method": "event.macroEnd",
+        "params": {
+          "sessionId": "s_srv_01",
+          "tsMs": 1760640001200,
+          "data": { "runId": "mr_1a2b3c4d", "status": "done", "text": "done member.leader-only who=Bob — 3/3 checks passed" }
+        }
+      }
     }
   ]
 }

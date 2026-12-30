@@ -1,0 +1,25 @@
+{
+  "description": "How a macro check's text matches a message a player was told (PROTOCOL.md §7.5, docs/MACROS.md §2). The runner's judge (packages/runner/src/engine/MacroJudge.ts) and every agent's told log (agents/core/.../bench/ToldLog.java) must agree on every case, so an honest agent's hint and the runner's verdict never differ. Plain text: SELECTORS.md §4.1 normalization on both sides, then contains. Text with {=name} captures: one word per capture, literal words with any run of whitespace between them, § codes stripped, case ignored (no NFKC on this path).",
+  "cases": [
+    { "message": "Your ticket is #42.", "text": "ticket is #42", "matches": true },
+    { "message": "Your ticket is #42.", "text": "ticket is #43", "matches": false },
+    { "message": "Hello there", "text": "hello", "matches": true },
+    { "message": "§cOnly the faction leader can do that.", "text": "Only the faction leader can do that", "matches": true },
+    { "message": "§cOnly the  §lfaction§r leader\tcan do that", "text": "only the faction leader can do that", "matches": true },
+    { "message": "&aDone", "text": "done", "matches": true },
+    { "message": "ﬁnally here", "text": "finally", "matches": true },
+    { "message": "zero​width", "text": "zerowidth", "matches": true },
+    { "message": "§c[MapFactions] You haven't been invited to North.", "text": "You haven't been invited to North", "matches": true },
+    { "message": "Costs 1.5 (+tax)", "text": "1.5 (+tax)", "matches": true },
+    { "message": "Costs 105 +tax", "text": "1.5 (+tax)", "matches": false },
+    { "message": "The bank listed it as #12.", "text": "listed it as #{=listing}", "matches": true },
+    { "message": "The bank listed it.", "text": "listed it as #{=listing}", "matches": false },
+    { "message": "The bank listed it as # 12", "text": "listed it as #{=listing}", "matches": false },
+    { "message": "§aCarol§r took §lexpedition #2", "text": "{=who} took expedition #{=n}", "matches": true },
+    { "message": "CAROL TOOK EXPEDITION #2", "text": "{=who} took expedition #{=n}", "matches": true },
+    { "message": "Carol left expedition #2", "text": "{=who} took expedition #{=n}", "matches": false },
+    { "message": "ticket [a] is #42", "text": "[a] is #{=n}", "matches": true },
+    { "message": "Posted   expedition #7 for 10", "text": "Posted expedition #{=id}", "matches": true },
+    { "message": "ﬁnal #3", "text": "final #{=n}", "matches": false }
+  ]
+}

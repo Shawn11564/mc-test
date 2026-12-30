@@ -1,0 +1,231 @@
+{
+  "additionalProperties": false,
+  "description": "MCTP notification: event.macroStep",
+  "type": "object",
+  "required": [
+    "jsonrpc",
+    "method",
+    "params"
+  ],
+  "properties": {
+    "jsonrpc": {
+      "const": "2.0",
+      "type": "string"
+    },
+    "method": {
+      "const": "event.macroStep",
+      "type": "string"
+    },
+    "params": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "data"
+      ],
+      "properties": {
+        "sessionId": {
+          "description": "Opaque session token from session.create.",
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "tsMs": {
+          "type": "number"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "runId",
+                "seq",
+                "phase",
+                "depth",
+                "kind",
+                "text",
+                "where"
+              ],
+              "properties": {
+                "runId": {
+                  "type": "string"
+                },
+                "seq": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "phase": {
+                  "const": "start",
+                  "type": "string"
+                },
+                "depth": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "anyOf": [
+                    {
+                      "const": "command",
+                      "type": "string"
+                    },
+                    {
+                      "const": "wait",
+                      "type": "string"
+                    },
+                    {
+                      "const": "waitfor",
+                      "type": "string"
+                    },
+                    {
+                      "const": "expect",
+                      "type": "string"
+                    },
+                    {
+                      "const": "run",
+                      "type": "string"
+                    },
+                    {
+                      "const": "say",
+                      "type": "string"
+                    },
+                    {
+                      "const": "pause",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "text": {
+                  "type": "string"
+                },
+                "where": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "runId",
+                "seq",
+                "phase",
+                "status"
+              ],
+              "properties": {
+                "runId": {
+                  "type": "string"
+                },
+                "seq": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "phase": {
+                  "const": "end",
+                  "type": "string"
+                },
+                "status": {
+                  "anyOf": [
+                    {
+                      "const": "ok",
+                      "type": "string"
+                    },
+                    {
+                      "const": "carriedOn",
+                      "type": "string"
+                    },
+                    {
+                      "const": "failed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "observed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "stopped",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "detail": {
+                  "type": "string"
+                },
+                "check": {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "who",
+                    "text",
+                    "negate",
+                    "windowMs",
+                    "closedBy",
+                    "hint",
+                    "told"
+                  ],
+                  "properties": {
+                    "who": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "negate": {
+                      "type": "boolean"
+                    },
+                    "windowMs": {
+                      "type": "number"
+                    },
+                    "closedBy": {
+                      "anyOf": [
+                        {
+                          "const": "match",
+                          "type": "string"
+                        },
+                        {
+                          "const": "timeout",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "hint": {
+                      "anyOf": [
+                        {
+                          "const": "pass",
+                          "type": "string"
+                        },
+                        {
+                          "const": "fail",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "told": {
+                      "type": "array",
+                      "items": {
+                        "additionalProperties": false,
+                        "type": "object",
+                        "required": [
+                          "seq",
+                          "text"
+                        ],
+                        "properties": {
+                          "seq": {
+                            "type": "integer"
+                          },
+                          "text": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

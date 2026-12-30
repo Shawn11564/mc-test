@@ -81,7 +81,15 @@ describe("matchCapabilities", () => {
     expect(CAPABILITY_KEYS).not.toContain("loader"); // loader is a target descriptor, not a boolean cap
     expect(CAPABILITY_KEYS).not.toContain("brittle"); // brittle is an advisory quality descriptor, not a boolean cap
     expect(CAPABILITY_KEYS).toContain("worldInteraction"); // acting on the world as the player
-    expect(CAPABILITY_KEYS.length).toBe(14);
+    expect(CAPABILITY_KEYS).toContain("benchMacros"); // saved macros run for the runner, which judges them
+    expect(CAPABILITY_KEYS).toContain("playerDiscovery");
+    expect(CAPABILITY_KEYS.length).toBe(16);
+  });
+
+  it("routes a macro step only to an agent that runs macros", () => {
+    // `benchMacros` is a real key, so a connection that doesn't advertise it can't satisfy it.
+    expect(matchCapabilities({ benchMacros: true }, { fakePlayers: true })).toEqual({ ok: false, unmet: ["benchMacros"] });
+    expect(matchCapabilities({ benchMacros: true }, { benchMacros: true, fakePlayers: true }).ok).toBe(true);
   });
 
   it("ignores the advisory `brittle` descriptor (it never participates in matching)", () => {

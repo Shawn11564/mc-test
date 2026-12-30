@@ -1,0 +1,68 @@
+{
+  "additionalProperties": false,
+  "description": "MCTP notification: event.macroEnd",
+  "type": "object",
+  "required": [
+    "jsonrpc",
+    "method",
+    "params"
+  ],
+  "properties": {
+    "jsonrpc": {
+      "const": "2.0",
+      "type": "string"
+    },
+    "method": {
+      "const": "event.macroEnd",
+      "type": "string"
+    },
+    "params": {
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "data"
+      ],
+      "properties": {
+        "sessionId": {
+          "description": "Opaque session token from session.create.",
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "tsMs": {
+          "type": "number"
+        },
+        "data": {
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "runId",
+            "status",
+            "text"
+          ],
+          "properties": {
+            "runId": {
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "const": "done",
+                  "type": "string"
+                },
+                {
+                  "const": "stopped",
+                  "type": "string"
+                }
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

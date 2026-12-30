@@ -71,7 +71,9 @@
         "fakePlayers": { "type": "boolean", "description": "Spawn/despawn fake players (server agent + Carpet backend)." },
         "typeText": { "type": "boolean", "description": "Type into fields." },
         "pressKey": { "type": "boolean", "description": "Send semantic key presses." },
-        "testIdTags": { "type": "boolean", "description": "Target emits invisible testId tags the driver can resolve." }
+        "testIdTags": { "type": "boolean", "description": "Target emits invisible testId tags the driver can resolve." },
+        "worldInteraction": { "type": "boolean", "description": "Act on the world as the player: use/attack blocks, hold items, look, move." },
+        "benchMacros": { "type": "boolean", "description": "Run the project's saved macros on the server agent and judge them in the runner (macro steps, mc-test run --features)." }
       }
     },
     "step": {
@@ -93,6 +95,7 @@
           "type",
           "press",
           "screenshot",
+          "wait",
           "useBlock",
           "attackBlock",
           "setHeldItem",
@@ -107,7 +110,8 @@
           "waitForPluginState",
           "fixture",
           "spawnFakePlayer",
-          "act"
+          "act",
+          "macro"
         ]
       }
     },

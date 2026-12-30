@@ -18,3 +18,4 @@ export * from "./capabilities.js";
 export * from "./mctp.js";
 export * from "./methods.js";
 export * from "./authoring.js";
+export * from "./features.js";

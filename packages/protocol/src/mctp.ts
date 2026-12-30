@@ -579,6 +579,20 @@ export type WorldRunCommandParams = Static<typeof WorldRunCommandParams>;
 export const WorldRunCommandResult = ResultObject({ chat: Type.Optional(ChatLine) });
 export type WorldRunCommandResult = Static<typeof WorldRunCommandResult>;
 
+/** Read-only player discovery, never console command enumeration. */
+export const WorldSuggestCommandsParams = StatefulParams({ prefix: Type.String() });
+export type WorldSuggestCommandsParams = Static<typeof WorldSuggestCommandsParams>;
+export const WorldSuggestCommandsResult = ResultObject({ commands: Type.Array(Type.String()) });
+export type WorldSuggestCommandsResult = Static<typeof WorldSuggestCommandsResult>;
+export const WorldGetPlayerViewParams = StatefulParams({});
+export type WorldGetPlayerViewParams = Static<typeof WorldGetPlayerViewParams>;
+export const WorldGetPlayerViewResult = ResultObject({
+  position: Vec3,
+  inventory: Type.Array(Obj({ type: Type.String(), count: Type.Integer() })),
+  chat: Type.Array(Obj({ seq: Type.Integer(), text: Type.String() })),
+});
+export type WorldGetPlayerViewResult = Static<typeof WorldGetPlayerViewResult>;
+
 export const ChatFilter = Obj({
   contains: Type.Optional(Type.String()),
   regex: Type.Optional(Type.String()),
@@ -1096,6 +1110,58 @@ export const PlayerListResult = ResultObject({
 });
 export type PlayerListResult = Static<typeof PlayerListResult>;
 
+// --- bench.* (cap `benchMacros`) -------------------------------------------
+
+/**
+ * `bench.runMacro` — start one of the project's saved macros (docs/MACROS.md)
+ * and answer at once with its `runId`; the run then reports itself as
+ * `event.macroStart` / `event.macroStep` / `event.macroEnd`. The agent runs the
+ * steps and reports what each player was told; the RUNNER judges every check
+ * (Prime Directive 2).
+ */
+export const BenchRunMacroParams = StatefulParams({
+  /** The macro's name (lookup ignores case). */
+  name: Type.String(),
+  /** The values as typed after `/m <name>`: positional, or `name=value`; quote a value with spaces. */
+  args: Type.Optional(Type.String()),
+  /**
+   * Run as this agent-owned actor (its permissions and position, and `{me}` in
+   * the macro). Omit to run as the server console. A real player is never
+   * accepted: the ownership registry is the safety boundary, as for `player.act`.
+   */
+  as: Type.Optional(Type.String()),
+});
+export type BenchRunMacroParams = Static<typeof BenchRunMacroParams>;
+
+export const BenchRunMacroResult = ResultObject({ runId: Type.String() });
+export type BenchRunMacroResult = Static<typeof BenchRunMacroResult>;
+
+/**
+ * `bench.stopMacro` — end a running macro, as `/macro stop` would: the open step
+ * ends `stopped` and the run ends `stopped`. How the runner keeps an unattended
+ * run from hanging (a budget that ran out, a `pause` nobody is there for).
+ */
+export const BenchStopMacroParams = StatefulParams({ runId: Type.String() });
+export type BenchStopMacroParams = Static<typeof BenchStopMacroParams>;
+
+export const BenchStopMacroResult = ResultObject({
+  runId: Type.String(),
+  /** False when the run had already finished: nothing was stopped. */
+  stopped: Type.Boolean(),
+});
+export type BenchStopMacroResult = Static<typeof BenchStopMacroResult>;
+
+/** `bench.continueMacro` — go on after a `pause` step, as `/macro continue` would. */
+export const BenchContinueMacroParams = StatefulParams({ runId: Type.String() });
+export type BenchContinueMacroParams = Static<typeof BenchContinueMacroParams>;
+
+export const BenchContinueMacroResult = ResultObject({
+  runId: Type.String(),
+  /** False when the run wasn't paused: nothing was resumed. */
+  resumed: Type.Boolean(),
+});
+export type BenchContinueMacroResult = Static<typeof BenchContinueMacroResult>;
+
 // ===========================================================================
 // 6. Event (notification) payloads
 // ===========================================================================
@@ -1159,3 +1225,143 @@ export const EventDisconnectedParams = Obj({
   data: EventDisconnectedData,
 });
 export type EventDisconnectedParams = Static<typeof EventDisconnectedParams>;
+
+// --- Macro runs (cap `benchMacros`, PROTOCOL.md §7.5) -------------------------
+
+/** What started a macro run: `bench.runMacro`, or a `/macro` / `/m` command typed in game or at the console. */
+export const MacroStartedBy = Type.Union([Type.Literal("mctp"), Type.Literal("command")]);
+export type MacroStartedBy = Static<typeof MacroStartedBy>;
+
+/** The kind of a macro step, one per line kind of the `.macro` format (docs/MACROS.md §2). */
+export const MacroStepKind = Type.Union([
+  Type.Literal("command"),
+  Type.Literal("wait"),
+  Type.Literal("waitfor"),
+  Type.Literal("expect"),
+  Type.Literal("run"),
+  Type.Literal("say"),
+  Type.Literal("pause"),
+]);
+export type MacroStepKind = Static<typeof MacroStepKind>;
+
+/**
+ * How a step ended, as the agent saw it: `ok`; `carriedOn` (a `-/` command
+ * failed and the run went on); `failed` (it stopped the run: a refused command,
+ * a `waitfor` that ran out, a nested macro that could not start); `observed` (a
+ * `waitfor`/`expect` closed its window — the verdict is the runner's);
+ * `stopped` (the run ended while it was open).
+ */
+export const MacroStepStatus = Type.Union([
+  Type.Literal("ok"),
+  Type.Literal("carriedOn"),
+  Type.Literal("failed"),
+  Type.Literal("observed"),
+  Type.Literal("stopped"),
+]);
+export type MacroStepStatus = Static<typeof MacroStepStatus>;
+
+/** One message a player was told, with its told-log sequence number. */
+export const MacroToldEntry = Obj({ seq: Type.Integer(), text: Type.String() });
+export type MacroToldEntry = Static<typeof MacroToldEntry>;
+
+/**
+ * The evidence window of a `waitfor`/`expect`: every message `who` was told
+ * after the step's command mark, up to the moment the window closed. The runner
+ * judges the check from `told` alone; `hint` is the agent's own reading and is
+ * never a verdict.
+ */
+export const MacroCheck = Obj({
+  who: Type.String(),
+  /** The text to look for, placeholders filled; may hold `{=name}` captures (one word each). */
+  text: Type.String(),
+  /** `expect … not told`: passes only when the message never came in the whole window. */
+  negate: Type.Boolean(),
+  windowMs: Type.Number(),
+  closedBy: Type.Union([Type.Literal("match"), Type.Literal("timeout")]),
+  hint: Type.Union([Type.Literal("pass"), Type.Literal("fail")]),
+  told: Type.Array(MacroToldEntry),
+});
+export type MacroCheck = Static<typeof MacroCheck>;
+
+/** `event.macroStart` payload: a run began. Sent once, before its first step. */
+export const EventMacroStartData = Obj({
+  runId: Type.String(),
+  /** The macro's name as its file declares it. */
+  macro: Type.String(),
+  /** The values as given (`bench.runMacro` `args`, or what followed `/m <name>`); empty when none. */
+  args: Type.String(),
+  /** The macro with its bound values, e.g. `member.leader-only who=Bob`. */
+  title: Type.String(),
+  /** Who runs it: the actor or player name, or the console's name. */
+  who: Type.String(),
+  startedBy: MacroStartedBy,
+  /** `file:line` of the macro's header. */
+  where: Type.String(),
+});
+export type EventMacroStartData = Static<typeof EventMacroStartData>;
+
+/** `event.macroStep` with `phase: "start"`: a step began. */
+export const EventMacroStepStartData = Obj({
+  runId: Type.String(),
+  /** 1-based, in the order steps start across the whole run (nested macros included). */
+  seq: Type.Integer({ minimum: 1 }),
+  phase: Type.Literal("start"),
+  /** `run` nesting: 0 = the macro that was started. */
+  depth: Type.Integer({ minimum: 0 }),
+  kind: MacroStepKind,
+  /** The step as it runs, placeholders filled (`-/actor Bob cmd faction flag set`). */
+  text: Type.String(),
+  /** `file:line` of the step. */
+  where: Type.String(),
+});
+export type EventMacroStepStartData = Static<typeof EventMacroStepStartData>;
+
+/** `event.macroStep` with `phase: "end"`: the step that started with the same `seq` ended. */
+export const EventMacroStepEndData = Obj({
+  runId: Type.String(),
+  seq: Type.Integer({ minimum: 1 }),
+  phase: Type.Literal("end"),
+  status: MacroStepStatus,
+  /** Why a command failed or was carried on, or why the run stopped. */
+  detail: Type.Optional(Type.String()),
+  /** Present on a `waitfor`/`expect` that closed its window: the evidence the runner judges. */
+  check: Type.Optional(MacroCheck),
+});
+export type EventMacroStepEndData = Static<typeof EventMacroStepEndData>;
+
+/** Every step arrives twice: once on start, once on end, in order. */
+export const EventMacroStepData = Type.Union([EventMacroStepStartData, EventMacroStepEndData]);
+export type EventMacroStepData = Static<typeof EventMacroStepData>;
+
+/** `event.macroEnd` payload: the run finished (`done`) or was stopped. Sent once, after its last step. */
+export const EventMacroEndData = Obj({
+  runId: Type.String(),
+  status: Type.Union([Type.Literal("done"), Type.Literal("stopped")]),
+  /** The agent's own closing line (e.g. `done greet who=Bob — 3/3 checks passed`); informational. */
+  text: Type.String(),
+});
+export type EventMacroEndData = Static<typeof EventMacroEndData>;
+
+/**
+ * Params of a macro event. The agent sends them to EVERY connected client — a
+ * watcher sees runs it didn't start, including a `/m` typed in game — so
+ * `sessionId` names the session whose `bench.runMacro` started the run, and is
+ * absent for a run started by a command.
+ */
+function macroEventParams<T extends ReturnType<typeof Obj> | typeof EventMacroStepData>(data: T) {
+  return Obj({
+    sessionId: Type.Optional(SessionId),
+    seq: Type.Optional(Type.Integer()),
+    tsMs: Type.Optional(Type.Number()),
+    data,
+  });
+}
+
+export const EventMacroStartParams = macroEventParams(EventMacroStartData);
+export type EventMacroStartParams = Static<typeof EventMacroStartParams>;
+
+export const EventMacroStepParams = macroEventParams(EventMacroStepData);
+export type EventMacroStepParams = Static<typeof EventMacroStepParams>;
+
+export const EventMacroEndParams = macroEventParams(EventMacroEndData);
+export type EventMacroEndParams = Static<typeof EventMacroEndParams>;

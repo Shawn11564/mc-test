@@ -19,6 +19,7 @@ import type { Static } from "@sinclair/typebox";
 export const CAPABILITY_KEYS = [
   "chat",
   "command",
+  "playerDiscovery",
   "containerGui",
   "clientScreens",
   "screenshot",
@@ -31,6 +32,7 @@ export const CAPABILITY_KEYS = [
   "typeText",
   "pressKey",
   "testIdTags",
+  "benchMacros",
 ] as const;
 
 export type CapabilityKey = (typeof CAPABILITY_KEYS)[number];
@@ -63,6 +65,7 @@ export const Capabilities = Type.Object(
   {
     chat: Type.Optional(Type.Boolean()),
     command: Type.Optional(Type.Boolean()),
+    playerDiscovery: Type.Optional(Type.Boolean()),
     containerGui: Type.Optional(Type.Boolean()),
     clientScreens: Type.Optional(Type.Boolean()),
     screenshot: Type.Optional(Type.Boolean()),
@@ -81,6 +84,14 @@ export const Capabilities = Type.Object(
     typeText: Type.Optional(Type.Boolean()),
     pressKey: Type.Optional(Type.Boolean()),
     testIdTags: Type.Optional(Type.Boolean()),
+    /**
+     * The server agent runs the project's saved macros for the runner
+     * (`bench.runMacro` / `bench.stopMacro` / `bench.continueMacro`) and reports
+     * every step, with each check's evidence window, as `event.macroStart` /
+     * `event.macroStep` / `event.macroEnd` (PROTOCOL.md §7.5). The agent reports;
+     * the runner judges.
+     */
+    benchMacros: Type.Optional(Type.Boolean()),
     /** Target descriptor: one loader or a set of acceptable loaders. */
     loader: Type.Optional(Type.Union([LoaderSchema, Type.Array(LoaderSchema)])),
     /** Target descriptor: a semver-ish MC version range, e.g. `">=1.8 <=1.21.4"`. */

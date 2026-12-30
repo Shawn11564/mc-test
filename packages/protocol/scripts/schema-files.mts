@@ -8,6 +8,7 @@ import type { TSchema } from "@sinclair/typebox";
 import { McptRequest, McptResponse, McptNotification, McptErrorObject } from "../src/mctp";
 import { Capabilities } from "../src/capabilities";
 import { Selector } from "../src/selectors";
+import { FeaturesFile } from "../src/features";
 import {
   METHOD_NAMES,
   EVENT_NAMES,
@@ -29,6 +30,8 @@ export const SCHEMA_FILES: SchemaFile[] = [
   { relPath: "mctp-error-object.schema.json", schema: McptErrorObject },
   { relPath: "capabilities.schema.json", schema: Capabilities },
   { relPath: "selector.schema.json", schema: Selector },
+  // A project's mc-test/features.yml (commandcenter spec/50 §4.1)
+  { relPath: "features.schema.json", schema: FeaturesFile },
   // Per-method request + result pair under schema/methods/
   ...METHOD_NAMES.map((name) => ({
     relPath: `methods/${name}.request.schema.json`,

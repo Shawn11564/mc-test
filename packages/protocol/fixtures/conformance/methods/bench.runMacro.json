@@ -1,0 +1,93 @@
+{
+  "method": "bench.runMacro",
+  "description": "Start one of the project's saved macros (docs/MACROS.md) as the console or as an agent-owned actor (`as`), and answer at once with its runId. The run then reports itself as event.macroStart / event.macroStep / event.macroEnd; the runner judges every check from the evidence window (PROTOCOL.md §7.5).",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 40,
+    "method": "bench.runMacro",
+    "params": {
+      "sessionId": "s_srv_01",
+      "name": "member.leader-only",
+      "args": "Bob",
+      "as": "Alice"
+    }
+  },
+  "responses": [
+    {
+      "name": "success",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 40,
+        "result": {
+          "ok": true,
+          "runId": "mr_1a2b3c4d"
+        }
+      }
+    },
+    {
+      "name": "asConsole",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "bench.runMacro",
+        "params": {
+          "sessionId": "s_srv_01",
+          "name": "world.prep"
+        }
+      },
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 41,
+        "result": {
+          "ok": true,
+          "runId": "mr_5e6f7a8b"
+        }
+      }
+    },
+    {
+      "name": "unknownMacro",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 40,
+        "error": {
+          "code": -32602,
+          "message": "bench.runMacro: no macro named nope",
+          "data": {
+            "reason": "invalidParams",
+            "retryable": false
+          }
+        }
+      }
+    },
+    {
+      "name": "notAnActor",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 40,
+        "error": {
+          "code": -32602,
+          "message": "bench.runMacro: Notch is not an agent-owned actor",
+          "data": {
+            "reason": "invalidParams",
+            "retryable": false
+          }
+        }
+      }
+    },
+    {
+      "name": "alreadyRunning",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 40,
+        "error": {
+          "code": -32602,
+          "message": "bench.runMacro: already running greet who=Bob as Alice",
+          "data": {
+            "reason": "invalidParams",
+            "retryable": true
+          }
+        }
+      }
+    }
+  ]
+}

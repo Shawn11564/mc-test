@@ -1,0 +1,242 @@
+{
+  "additionalProperties": false,
+  "$id": "https://mc-test.dev/schema/features.schema.json",
+  "title": "mc-test features.yml",
+  "description": "A project's features, what each is expected to do, and how each is tested (commandcenter spec/50 §4.1). Paths are relative to the project root (the folder that holds mc-test/).",
+  "type": "object",
+  "required": [
+    "features"
+  ],
+  "properties": {
+    "version": {
+      "const": 1,
+      "type": "number"
+    },
+    "macros": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "run": {
+      "additionalProperties": false,
+      "type": "object",
+      "properties": {
+        "as": {
+          "type": "string"
+        },
+        "setup": {
+          "type": "array",
+          "items": {
+            "additionalProperties": false,
+            "type": "object",
+            "required": [
+              "macro"
+            ],
+            "properties": {
+              "macro": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "args": {
+                "type": "string"
+              },
+              "as": {
+                "type": "string"
+              },
+              "timeoutMs": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            }
+          }
+        }
+      }
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "expectations"
+        ],
+        "properties": {
+          "id": {
+            "pattern": "^[a-z0-9][a-z0-9._-]*$",
+            "description": "Stable, dotted lower-case id; guide boxes and test runs cite it.",
+            "type": "string"
+          },
+          "section": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "setup": {
+            "type": "array",
+            "items": {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "macro"
+              ],
+              "properties": {
+                "macro": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "args": {
+                  "type": "string"
+                },
+                "as": {
+                  "type": "string"
+                },
+                "timeoutMs": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "expectations": {
+            "type": "array",
+            "items": {
+              "additionalProperties": false,
+              "type": "object",
+              "required": [
+                "id",
+                "how",
+                "state"
+              ],
+              "properties": {
+                "id": {
+                  "pattern": "^[a-z0-9][a-z0-9._-]*$",
+                  "description": "Stable, dotted lower-case id; guide boxes and test runs cite it.",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "told": {
+                  "type": "string"
+                },
+                "how": {
+                  "description": "How the expectation is tested: { macro, args?, as? } | { mctest } | { hand }.",
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "type": "object",
+                      "required": [
+                        "macro"
+                      ],
+                      "properties": {
+                        "macro": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "args": {
+                          "type": "string"
+                        },
+                        "as": {
+                          "type": "string"
+                        },
+                        "timeoutMs": {
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      }
+                    },
+                    {
+                      "additionalProperties": false,
+                      "type": "object",
+                      "required": [
+                        "mctest"
+                      ],
+                      "properties": {
+                        "mctest": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      }
+                    },
+                    {
+                      "additionalProperties": false,
+                      "type": "object",
+                      "required": [
+                        "hand"
+                      ],
+                      "properties": {
+                        "hand": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "state": {
+                  "anyOf": [
+                    {
+                      "const": "proposed",
+                      "type": "string"
+                    },
+                    {
+                      "const": "approved",
+                      "type": "string"
+                    }
+                  ]
+                },
+                "approved": {
+                  "additionalProperties": false,
+                  "type": "object",
+                  "required": [
+                    "by",
+                    "on"
+                  ],
+                  "properties": {
+                    "by": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "on": {
+                      "pattern": "^\\d{4}-\\d{2}-\\d{2}",
+                      "type": "string"
+                    },
+                    "sha": {
+                      "type": "string"
+                    },
+                    "hash": {
+                      "pattern": "^sha256:[0-9a-f]{16}$",
+                      "type": "string"
+                    }
+                  }
+                },
+                "source": {
+                  "type": "string"
+                },
+                "notes": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "method": "bench.continueMacro",
+  "description": "Go on after a pause step, as /macro continue would (a person at the bench did the step only a person can do).",
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 43,
+    "method": "bench.continueMacro",
+    "params": {
+      "sessionId": "s_srv_01",
+      "runId": "mr_1a2b3c4d"
+    }
+  },
+  "responses": [
+    {
+      "name": "success",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 43,
+        "result": {
+          "ok": true,
+          "runId": "mr_1a2b3c4d",
+          "resumed": true
+        }
+      }
+    },
+    {
+      "name": "notPaused",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 43,
+        "result": {
+          "ok": true,
+          "runId": "mr_1a2b3c4d",
+          "resumed": false
+        }
+      }
+    },
+    {
+      "name": "unknownRun",
+      "envelope": {
+        "jsonrpc": "2.0",
+        "id": 43,
+        "error": {
+          "code": -32602,
+          "message": "bench.continueMacro: no macro run mr_00000000",
+          "data": {
+            "reason": "invalidParams",
+            "retryable": false
+          }
+        }
+      }
+    }
+  ]
+}

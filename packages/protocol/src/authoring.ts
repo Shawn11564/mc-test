@@ -104,6 +104,16 @@ export interface ScreenshotStep {
 }
 
 /**
+ * Hold for a fixed time (runner-side, no capability). Not a way to wait for state —
+ * use a `waitFor*` verb for that. It is for a FILMED run (`--video`): let a GUI
+ * settle before its screenshot, and keep a shot on screen long enough to watch.
+ * `wait: 1500` or `wait: { ms: 1500 }`; at most 60 s.
+ */
+export interface WaitStep {
+  wait: number | { ms: number };
+}
+
+/**
  * World-interaction verbs (cap `worldInteraction`). A test ACTS on the world as
  * the player: the placement/protection shape (`sneak`-click a face with an item
  * held) that GUI + chat verbs alone cannot express.
@@ -318,6 +328,27 @@ export interface ActStep {
   };
 }
 
+/**
+ * Run one of the project's saved macros (docs/MACROS.md) on the server agent and
+ * judge it in the runner (cap `benchMacros`; PROTOCOL.md §7.5 `bench.runMacro`).
+ * The step passes when the run ends `done` and the runner judges every
+ * `waitfor`/`expect` window a pass. The string shorthand is what follows `/m`:
+ * `macro: "member.leader-only Bob"`.
+ */
+export interface MacroStep {
+  macro:
+    | string
+    | {
+        name: string;
+        /** The values as typed after `/m <name>`. */
+        args?: string;
+        /** Run as this agent-owned actor; omit to run as the console. */
+        as?: string;
+        /** Budget for the whole run; the runner stops it (`bench.stopMacro`) when it runs out. Default 120000ms. */
+        timeoutMs?: number;
+      };
+}
+
 /** The portable actor verbs an `act` step may drive (PROTOCOL.md §7.5). */
 export type ActVerb =
   | "teleport"
@@ -349,6 +380,7 @@ export type Step =
   | TypeStep
   | PressStep
   | ScreenshotStep
+  | WaitStep
   | UseBlockStep
   | AttackBlockStep
   | SetHeldItemStep
@@ -363,7 +395,8 @@ export type Step =
   | AssertPluginStateStep
   | FixtureStep
   | SpawnFakePlayerStep
-  | ActStep;
+  | ActStep
+  | MacroStep;
 
 /** The canonical step verbs (ROADMAP §10), for validation/loaders. */
 export const STEP_VERBS = [
@@ -379,6 +412,7 @@ export const STEP_VERBS = [
   "type",
   "press",
   "screenshot",
+  "wait",
   "useBlock",
   "attackBlock",
   "setHeldItem",
@@ -394,6 +428,7 @@ export const STEP_VERBS = [
   "fixture",
   "spawnFakePlayer",
   "act",
+  "macro",
 ] as const;
 
 export type StepVerb = (typeof STEP_VERBS)[number];

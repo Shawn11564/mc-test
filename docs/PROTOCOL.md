@@ -384,6 +384,7 @@ The canonical capability-key set is exactly these flat keys:
 |---|---|---|
 | `chat` | `world.sendChat`, `world.waitForChat`, `event.chat` | headlessBot, clientMod, serverMod |
 | `command` | `world.runCommand` | all that can act as a player |
+| `playerDiscovery` | `world.suggestCommands`, `world.getPlayerView` | headlessBot (rendered agents currently unavailable) |
 | `containerGui` | `screen.get`, `screen.listElements`, `screen.clickElement` over **container/inventory** GUIs | headlessBot, clientMod, serverMod |
 | `clientScreens` | `screen.get`, `screen.listElements`, `screen.clickElement`, `screen.waitForScreen`, `screen.close` over **client-rendered Screens/widgets** | **clientMod only** |
 | `screenshot` | `screen.screenshot` | clientMod, pixelOcr |
@@ -396,6 +397,7 @@ The canonical capability-key set is exactly these flat keys:
 | `typeText` | `screen.typeText` | headlessBot (anvil/sign), clientMod, pixelOcr |
 | `pressKey` | `screen.pressKey` | clientMod, pixelOcr |
 | `testIdTags` | `testId` selector resolution via the `testId` carriers (§7.3.2) | headlessBot, clientMod, serverMod (SUTs we control) |
+| `benchMacros` | `bench.runMacro`, `bench.stopMacro`, `bench.continueMacro`, `event.macroStart`, `event.macroStep`, `event.macroEnd` — the project's saved macros, run by the agent and judged by the runner | serverMod (server-neoforge, server-fabric) |
 
 Three **advisory descriptors** accompany the capability set in negotiation; they describe the target or the driver, **not** a callable surface, and are deliberately **NOT** part of the canonical (flat) capability-key set above — so they **never participate in capability matching** (§5.1) and a test can never list them in `requiredCapabilities`/`optionalCapabilities`:
 - `loader` (enum) — target descriptor: which loader the agent serves.
@@ -410,7 +412,7 @@ Drivers typically advertise these bundles; the runner may request them by listin
 
 - **headlessBot** → `command, chat, containerGui, typeText, worldInteraction, testIdTags` (+ `worldTruth` when paired with a server agent over the same matrix target).
 - **clientMod** → everything in headlessBot **plus** `clientScreens, pressKey, screenshot, rendering`.
-- **serverPlugin / serverMod** → `worldTruth, pluginState, fixtures, fakePlayers, chat, testIdTags` (no client UI).
+- **serverPlugin / serverMod** → `worldTruth, pluginState, fixtures, fakePlayers, chat, testIdTags` (no client UI), plus `benchMacros` on the agents that run `/macro` (server-neoforge, server-fabric).
 - **pixelOcr** → `chat, command, containerGui, clientScreens, screenshot, rendering, typeText, pressKey` (selectors resolved by OCR/template; last resort). It additionally advertises the advisory `brittle: true` quality descriptor (§6.1) — not a capability key, so it never affects matching, only the runner's report note.
 
 ### 6.3 Capability detail (value) objects
@@ -1080,19 +1082,44 @@ Result:
 > `query`, gated by the same `pluginState` capability. Result shape is unchanged
 > (`{ ok, query, value, matched, valueJson }`, here `value` a boolean).
 
-#### `bench.runMacro`  *(cap `benchMacros` — PROVISIONAL, spike 2026-10-16, server-neoforge + server-fabric)*
-> **Not canonical yet.** A spike for runner-judged macros (CC spec/40, the feature-map plan). It is not in the
-> canonical capability set (§6.1), has no TS/JSON-Schema pair under `packages/protocol/schema/methods/`, and may
-> change. Both agents send the same shapes from the core `bench.MacroEvents`. Proof:
-> `node tests/e2e/run-macro-mctp.mjs [neoforge|fabric]`.
-
-Starts a saved macro (docs/MACROS.md) as the console, or as the agent-owned actor named by `as`, and answers at once; the run then reports itself as events. `args` is the text a person would type after `/m <name>`.
+#### `bench.runMacro`  *(cap `benchMacros`)*
+Starts one of the project's saved macros (docs/MACROS.md) as the console, or as the agent-owned actor named by `as`, and answers at once with its `runId`; the run then reports itself as events (below). `args` is the text a person would type after `/m <name>`. This is how the runner uses a project's check macros as tests: **the agent runs the steps and reports what each player was told; the runner judges every check** (Prime Directive 2). The agent's own ✔/✘ arrives as `hint` and is never a verdict.
 ```json
 { "method": "bench.runMacro", "params": { "sessionId": "s_7f3c1a", "name": "member.leader-only", "args": "Bob", "as": "Alice" } }
 ```
-Result `{ "ok": true, "runId": "mr_1a2b3c4d" }`. An unknown macro, arguments that don't fit, a run already going for the same invoker, or an `as` the agent doesn't own → `-32602 invalidParams`.
+| Param | Req? | Meaning |
+|---|---|---|
+| `name` | yes | The macro's name (lookup ignores case). |
+| `args` | no | The values as typed after `/m <name>`: positional, or `name=value`; quote a value with spaces. |
+| `as` | no | Run as this **agent-owned** actor (its permissions, position and `{me}`). Omit to run as the console. A real player is never accepted: the ownership registry is the safety boundary, as for `player.act`. |
 
-Every step then arrives twice as **`event.macroStep`**: `{ runId, seq, phase: "start", depth, kind, text, where }` and `{ runId, seq, phase: "end", status, detail?, check? }`. `kind` ∈ `command|wait|waitfor|expect|run|say|pause`; `depth` is the `run` nesting (0 = the macro started); `where` is `file:line`; `status` ∈ `ok|carriedOn|failed|observed|stopped`. A `waitfor`/`expect` ends with its **evidence window**: `check: { who, text, negate, windowMs, closedBy: "match"|"timeout", hint: "pass"|"fail", told: [{ seq, text }] }`: every message `who` was told after the step's command mark. **The runner judges `check` from `told` alone** (selector text normalization, `{=name}` captures one word; a negated check passes only on `closedBy:"timeout"` with no match). `hint` is the agent's own reading and is never a verdict. The run ends with **`event.macroEnd`** `{ runId, status: "done"|"stopped", text }`.
+Result `{ "ok": true, "runId": "mr_1a2b3c4d" }`. An unknown macro, arguments that don't fit, a run already going for the same invoker, or an `as` the agent doesn't own (or that isn't online) → `-32602 invalidParams`. Events of the run may arrive **before** this reply: a client subscribes first and keeps what arrives early.
+
+#### `bench.stopMacro`  *(cap `benchMacros`)*
+Ends a running macro as `/macro stop` would: the open step ends `stopped`, then the run (`event.macroEnd` `status:"stopped"`). How the runner keeps an unattended run from hanging: a budget that ran out, or a `pause` nobody is there for.
+```json
+{ "method": "bench.stopMacro", "params": { "sessionId": "s_7f3c1a", "runId": "mr_1a2b3c4d" } }
+```
+Result `{ "ok": true, "runId": "mr_1a2b3c4d", "stopped": true }`; `stopped:false` when the run had already finished. A run id the agent doesn't know → `-32602 invalidParams`. Any session may stop any run, including one started in game.
+
+#### `bench.continueMacro`  *(cap `benchMacros`)*
+Goes on after a `pause` step, as `/macro continue` would: a person at the bench did the step only a person can do.
+```json
+{ "method": "bench.continueMacro", "params": { "sessionId": "s_7f3c1a", "runId": "mr_1a2b3c4d" } }
+```
+Result `{ "ok": true, "runId": "mr_1a2b3c4d", "resumed": true }`; `resumed:false` when the run wasn't paused. An unknown run id → `-32602 invalidParams`.
+
+#### Macro events: `event.macroStart` · `event.macroStep` · `event.macroEnd`  *(cap `benchMacros`)*
+**Every** macro run reports itself, whoever started it — `bench.runMacro`, or a `/m` typed in game or at the console (`startedBy`) — so a watcher (`mc-test watch`) sees and judges runs it didn't start. The agent sends them to **every** connected client, in the §3.6 envelope `{ sessionId?, tsMs, data }`: `sessionId` names the session whose `bench.runMacro` started the run, and is absent for a run started by a command.
+
+| Event | `data` | When |
+|---|---|---|
+| `event.macroStart` | `{ runId, macro, args, title, who, startedBy: "mctp"\|"command", where }` | Once, before the first step. `title` is the macro with its bound values (`member.leader-only who=Bob`), `who` the invoker (actor, player or console name), `where` the header's `file:line`. |
+| `event.macroStep` (`phase:"start"`) | `{ runId, seq, phase, depth, kind, text, where }` | A step began. `seq` is 1-based across the whole run, nested macros included; `depth` is the `run` nesting (0 = the macro started); `kind` ∈ `command\|wait\|waitfor\|expect\|run\|say\|pause`; `text` is the step as it runs, placeholders filled; `where` is `file:line`. |
+| `event.macroStep` (`phase:"end"`) | `{ runId, seq, phase, status, detail?, check? }` | The step with the same `seq` ended. `status` ∈ `ok\|carriedOn\|failed\|observed\|stopped` (`carriedOn`: a `-/` command failed and the run went on; `failed`: it stopped the run; `observed`: a check closed its window; `stopped`: the run ended while it was open). |
+| `event.macroEnd` | `{ runId, status: "done"\|"stopped", text }` | Once, after the last step. `text` is the agent's own closing line (informational). |
+
+Every step arrives exactly twice — start, then end — in order. A `waitfor`/`expect` ends with its **evidence window**: `check: { who, text, negate, windowMs, closedBy: "match"|"timeout", hint: "pass"|"fail", told: [{ seq, text }] }`, every message `who` was told after the step's command mark, up to the moment the window closed. **The runner judges `check` from `told` alone**: plain text matches as the selectors compare text (SELECTORS.md §4.1 normalization, then *contains*); text with `{=name}` captures matches one word per capture, colour codes stripped, case ignored; a negated check passes only on `closedBy:"timeout"` with no match. The shared table `packages/protocol/fixtures/conformance/told-matching.json` pins this down: the runner's judge and every agent's told log must agree on every case, so an honest agent's `hint` never differs from the verdict. Proof on real servers: `node tests/e2e/run-macro-mctp.mjs [neoforge|fabric]`.
 
 ---
 
@@ -1437,6 +1464,7 @@ These notes keep both reference implementations honest against the same contract
 | `world.useBlock`/`world.attackBlock`/`world.setHeldItem`/`world.look`/`world.move` | ✅ | ✅ | ➖ | ➖ (sees only pixels) |
 | `truth.getWorldBlock`/`truth.getEntities`/`truth.getContainer`/`truth.getItem`/`getPlayerState`/`getLogs` | via server session | ✅ (client log) | ✅ | ➖ |
 | `fixture.reset`/`fixture.set`/`player.spawnFake`/`player.act`/`truth.assertPluginState` | ➖ | ➖ | ✅ | ➖ |
+| `bench.runMacro`/`bench.stopMacro`/`bench.continueMacro` + `event.macro*` | ➖ | ➖ | ✅ (server-neoforge, server-fabric) | ➖ |
 | `subscribe`/`unsubscribe` (chat/log/screen) | chat(+screen) | chat/log/screen | chat/log | ➖ |
 
 (✅ supported, ➖ not advertised — negotiation will deny the corresponding capability.)
@@ -1446,15 +1474,15 @@ These notes keep both reference implementations honest against the same contract
 ## 13. Quick reference — method and event index
 
 **Methods (requests) — canonical catalog:**
-`session.create`, `session.describe`, `session.close`, `session.ping`, `world.join`, `world.leave`, `world.sendChat`, `world.runCommand`, `world.waitForChat`, `screen.get`, `screen.listElements`, `screen.clickElement`, `screen.typeText`, `screen.pressKey`, `screen.screenshot`, `screen.waitForScreen`, `screen.close`, `world.useBlock`, `world.attackBlock`, `world.setHeldItem`, `world.look`, `world.move`, `truth.getWorldBlock`, `truth.getEntities`, `truth.getContainer`, `truth.getItem`, `truth.assertPluginState`, `fixture.set`, `fixture.reset`, `player.spawnFake`, `player.despawnFake`, `player.act`, `player.list`.
+`session.create`, `session.describe`, `session.close`, `session.ping`, `world.join`, `world.leave`, `world.sendChat`, `world.runCommand`, `world.suggestCommands`, `world.getPlayerView`, `world.waitForChat`, `screen.get`, `screen.listElements`, `screen.clickElement`, `screen.typeText`, `screen.pressKey`, `screen.screenshot`, `screen.waitForScreen`, `screen.close`, `world.useBlock`, `world.attackBlock`, `world.setHeldItem`, `world.look`, `world.move`, `truth.getWorldBlock`, `truth.getEntities`, `truth.getContainer`, `truth.getItem`, `truth.assertPluginState`, `fixture.set`, `fixture.reset`, `player.spawnFake`, `player.despawnFake`, `player.act`, `player.list`, `player.menu`, `bench.runMacro`, `bench.stopMacro`, `bench.continueMacro`.
 
 *(Non-canon agent extensions documented above but outside the canonical catalog: `useItem`, `move`, `getWindow`, `getPlayerState`, `getLogs`, `subscribe`, `unsubscribe`.)*
 
-**Events (notifications):** `event.chat`, `event.screenChanged`, `event.log`, `event.disconnected`.
+**Events (notifications):** `event.chat`, `event.screenChanged`, `event.log`, `event.disconnected`, `event.macroStart`, `event.macroStep`, `event.macroEnd`.
 
 **Streams (extension `subscribe` `stream` values):** `chat`, `log`, `screenChanged`.
 
-**Capability keys (flat, canonical):** `chat`, `command`, `containerGui`, `clientScreens`, `screenshot`, `rendering`, `worldInteraction`, `worldTruth`, `pluginState`, `fixtures`, `fakePlayers`, `typeText`, `pressKey`, `testIdTags`. Advisory descriptors (NOT capability keys; never matched): `loader` (enum) and `mcVersionRange` (string) — target descriptors; `brittle` (boolean, advertised by `pixelOcr`) — quality descriptor surfaced by the runner as a report note (§6.1).
+**Capability keys (flat, canonical):** `chat`, `command`, `containerGui`, `clientScreens`, `screenshot`, `rendering`, `worldInteraction`, `worldTruth`, `pluginState`, `fixtures`, `fakePlayers`, `typeText`, `pressKey`, `testIdTags`, `benchMacros`. Advisory descriptors (NOT capability keys; never matched): `loader` (enum) and `mcVersionRange` (string) — target descriptors; `brittle` (boolean, advertised by `pixelOcr`) — quality descriptor surfaced by the runner as a report note (§6.1).
 
 **Selector keys (shape only; grammar in `SELECTORS.md`):** `label`, `text`, `textContains`, `loreContains`, `itemType`, `role`, `index`, `nth`, `within`, `testId`. Role enum: `button` | `slot` | `label` | `input` | `tab` | `list` | `listItem`.
 
@@ -1462,4 +1490,15 @@ These notes keep both reference implementations honest against the same contract
 
 **Reserved loader-provided `truth.assertPluginState` queries** (SUT-agnostic, resolved from the loader before any SUT probe; cap `pluginState`): `mod.loaded` / `plugin.loaded` (synonyms), `args: { id }` or shorthand `mod.loaded(<id>)`.
 
-**Registered driver ids** (cost order, defined canonically in `CAPABILITIES.md` §7): `server` < `headless` < `inprocess` < `pixel`. The cost-1 `server` driver runs a **server-truth-only** session (its co-selected server agent *is* the connection; no player join — `world.join`/`world.leave` are no-ops), advertising `worldTruth, pluginState, fixtures, fakePlayers`.
+**Registered driver ids** (cost order, defined canonically in `CAPABILITIES.md` §7): `server` < `headless` < `inprocess` < `pixel`. The cost-1 `server` driver runs a **server-truth-only** session (its co-selected server agent *is* the connection; no player join — `world.join`/`world.leave` are no-ops), advertising `worldTruth, pluginState, fixtures, fakePlayers, benchMacros`.
+
+## Player exploration discovery primitives
+
+The additive `playerDiscovery` capability grants two read-only player-scoped methods. The headless driver and NeoForge 1.21.1 client bridge implement both; other agents must not advertise it until both are implemented. Unavailable discovery is reported explicitly by `mc-test crawl`.
+
+- `world.suggestCommands { sessionId, prefix }` returns `{ ok: true, commands: string[] }`. `prefix` is a command prefix without the optional leading slash; trailing spaces request the next argument. Results are full command lines without a leading slash, drawn from the joined player's permission-filtered server commands. Prefixes cannot contain line breaks; headless accepts up to 512 characters, the NeoForge bridge up to 256. Completions are discovery evidence, not proof of successful execution. Legacy strings and Brigadier `{ match }` responses are normalized by headless; NeoForge uses the actual client dispatcher and server-backed suggestion provider.
+- `world.getPlayerView { sessionId }` returns `{ ok: true, position: {x,y,z}, inventory: [{type,count}], chat: [{seq,text}] }`. Chat is a bounded ring of received messages (headless: 500, NeoForge: 256); `seq` increases monotonically within the instance. It is evidence, not a command verdict. No mutation or privileged server-state enumeration is performed.
+
+The Bukkit `fixtures` capability additionally supports `fixture.set` recipe `playerPosition`, args `{ player, x, y, z, world? }`. It requires an online player and finite coordinates, teleports using Bukkit, clears velocity, and registers a session-ledger undo. It grants no permissions. This is explicit administrative setup for deterministic player exploration; modded loaders do not advertise this recipe merely by granting `fixtures`.
+
+See [PLAYER_EXPLORATION.md](./PLAYER_EXPLORATION.md) for the profile, evidence/status contract, limits and named real-client regression harness.

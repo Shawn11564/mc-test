@@ -25,7 +25,7 @@ describe("schema/TS drift gate", () => {
   }
 
   it("emits the expected number of files", () => {
-    // 6 top-level + 34 methods x 2 (request+result) + 4 events = 78
-    expect(SCHEMA_FILES.length).toBe(78);
+    // 7 top-level (incl. features.yml) + 39 methods x 2 (request+result) + 7 events = 92
+    expect(SCHEMA_FILES.length).toBe(92);
   });
 });
