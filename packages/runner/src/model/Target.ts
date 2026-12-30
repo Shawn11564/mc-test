@@ -218,6 +218,28 @@ export interface MatrixTarget {
    * `mc-test run --features` run. Relative to the working directory.
    */
   macros?: string | string[];
+  /** How `mc-test dev` builds this target's SUT and checks that a reset worked (docs/DEV_SESSIONS.md). */
+  dev?: DevConfig;
+}
+
+/** One read a dev session compares against its value on a clean boot. */
+export interface DevProbe {
+  /** A `truth.assertPluginState` query, read without an expectation. */
+  query?: string;
+  plugin?: string;
+  args?: Record<string, unknown>;
+  /** Or the type of one block (its chunk must stay loaded without players). */
+  block?: { x: number; y: number; z: number; world?: string };
+}
+
+/** A target's `dev:` settings. */
+export interface DevConfig {
+  /** Shell command that builds the SUT, run in the working directory by `mc-test dev apply`. */
+  build?: string;
+  /** What must read as it did on a clean boot before a reset counts without a restart. None → every reset restarts. */
+  probes?: DevProbe[];
+  /** Stop the session after this many minutes without a command. Default 30. */
+  idleMinutes?: number;
 }
 
 /** The whole matrix file. */

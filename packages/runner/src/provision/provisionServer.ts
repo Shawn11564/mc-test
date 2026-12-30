@@ -53,6 +53,8 @@ export interface ServerProvisionOptions {
   jvmArgs?: string[];
   /** Extra environment for the server process (e.g. `MCTEST_MACROS`). */
   env?: Record<string, string>;
+  /** Called once everything is installed, before the first boot (a dev session copies the pristine dir here). */
+  beforeFirstBoot?: (instanceDir: string) => void;
 }
 
 /**
@@ -91,6 +93,7 @@ export function provisionServer(opts: ServerProvisionOptions): Promise<Provision
       ...(opts.shareRuntime !== undefined ? { shareRuntime: opts.shareRuntime } : {}),
       ...(opts.jvmArgs?.length ? { jvmArgs: opts.jvmArgs } : {}),
       ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.beforeFirstBoot ? { beforeFirstBoot: opts.beforeFirstBoot } : {}),
     });
   }
   return provisionModded({
@@ -117,5 +120,6 @@ export function provisionServer(opts: ServerProvisionOptions): Promise<Provision
     ...(opts.shareRuntime !== undefined ? { shareRuntime: opts.shareRuntime } : {}),
     ...(opts.jvmArgs?.length ? { jvmArgs: opts.jvmArgs } : {}),
     ...(opts.env ? { env: opts.env } : {}),
+    ...(opts.beforeFirstBoot ? { beforeFirstBoot: opts.beforeFirstBoot } : {}),
   });
 }

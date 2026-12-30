@@ -72,6 +72,8 @@ import {
 } from "./doctor/Preflight.js";
 import type { MatrixFile, MatrixTarget } from "./model/Target.js";
 import type { TestResult } from "./model/result.js";
+import { cmdDev, type DevHost } from "./dev/DevCli.js";
+import { runOnDevSession, type DevRun } from "./dev/DevRun.js";
 import { TargetCoverage, jacocoResource, resolveJacoco, type TargetCoverageReport } from "./coverage/Coverage.js";
 import { createInterface } from "node:readline";
 import {
@@ -408,6 +410,8 @@ interface RunOpts {
   coverage?: Map<string, TargetCoverage>;
   /** `--video`: start rendered clients on a display they can be filmed from. */
   filmable?: boolean;
+  /** A dev session copies the installed, never-booted server dir here (its clean state). */
+  beforeFirstBoot?: (instanceDir: string) => void;
 }
 
 
@@ -557,6 +561,7 @@ function buildProvision(
         shareRuntime: runOpts.shareRuntime,
         ...(jvmArgs.length ? { jvmArgs } : {}),
         ...(Object.keys(env).length ? { env } : {}),
+        ...(runOpts.beforeFirstBoot ? { beforeFirstBoot: runOpts.beforeFirstBoot } : {}),
         onLog: () => {},
       });
       activeServer = server;
@@ -594,6 +599,7 @@ function buildProvision(
       logPath: server.logPath,
       ...(agentConns.length ? { agents: agentConns } : {}),
       ...(server.modLoad ? { modLoad: server.modLoad } : {}),
+      server: { control: server.control, installed: server.installed, instanceDir: server.instanceDir },
       ...(coverage && capture ? { coverage: { afterCase: (caseId: string) => coverage.afterCase(capture, caseId) } } : {}),
       stop: async () => {
         // What ran after the last case is the teardown's, dumped before the agent goes away.
@@ -970,7 +976,7 @@ const ATTACHED_AGENT_CAPABILITIES: Capabilities = {
   benchMacros: true,
 };
 
-async function cmdRun(args: Args): Promise<number> {
+async function cmdRun(args: Args, dev?: DevRun): Promise<number> {
   const featureRun = args.flags["features"] !== undefined ? await prepareFeatureRun(args) : undefined;
   if (typeof featureRun === "number") return featureRun;
   const stepFiles = args._.slice(1);
@@ -984,11 +990,13 @@ async function cmdRun(args: Args): Promise<number> {
   // `--agent <url>`: run against a bench server that's already up (its world, its state) instead of booting one.
   const attachUrl = args.flags["agent"] && args.flags["agent"] !== "true" ? args.flags["agent"] : undefined;
   const matrixPath = resolve(args.flags["matrix"] ?? "mc-test.yml");
-  if (!attachUrl && !existsSync(matrixPath)) {
+  if (!dev && !attachUrl && !existsSync(matrixPath)) {
     console.error(`matrix file not found: ${matrixPath} (pass --matrix, or --agent to use a running server)`);
     return 2;
   }
-  const matrix: MatrixFile = attachUrl
+  const matrix: MatrixFile = dev
+    ? { version: 1, targets: [dev.target] }
+    : attachUrl
     ? { version: 1, targets: [{ id: args.flags["target"] && args.flags["target"] !== "true" ? args.flags["target"] : "bench", loader: "vanilla", mc: "" }] }
     : loadMatrix(matrixPath);
 
@@ -1060,7 +1068,7 @@ async function cmdRun(args: Args): Promise<number> {
   // agent jar or an absent display is left to degrade into an honest skip, which is
   // the whole point of capability negotiation. `--strict-preflight` refuses to run a
   // degraded session at all; `--no-preflight` opts out.
-  if (args.flags["no-preflight"] !== "true" && !attachUrl) {
+  if (args.flags["no-preflight"] !== "true" && !attachUrl && !dev) {
     const strictPre = args.flags["strict-preflight"] === "true";
     const report = await buildPreflight({
       matrixPath,
@@ -1100,7 +1108,7 @@ async function cmdRun(args: Args): Promise<number> {
     console.error(e instanceof Error ? e.message : String(e));
     return 2;
   }
-  const runner = new Runner(defaultRegistry(), events, {
+  const runner = new Runner(dev?.registry ?? defaultRegistry(), events, {
     ...(bench ? { onMacroPause: bench.pause } : {}),
     ...(video ? { video } : {}),
   });
@@ -1126,7 +1134,7 @@ async function cmdRun(args: Args): Promise<number> {
     console.error("--coverage needs the classes to measure, e.g. --coverage dev.mrshawn.mapfactions.*");
     return 2;
   }
-  const coverageTargets = targets.flatMap((t) => {
+  const coverageTargets = (dev ? [] : targets).flatMap((t) => {
     const includes = coverageFlag
       ? coverageFlag.split(/[,:]/).map((s) => s.trim()).filter(Boolean)
       : t.coverage?.includes ?? [];
@@ -1154,7 +1162,7 @@ async function cmdRun(args: Args): Promise<number> {
   // on the success path, or keepOnFailure retention) BEFORE booting anything, so
   // `.mc-test/run/` stays bounded instead of growing every run. Skipped under
   // --reuse (its stable dir is intentionally persistent and not sweep-eligible).
-  if (!runOpts.reuse) {
+  if (!runOpts.reuse && !dev) {
     const workDir = resolve(prov.workDir ?? ".mc-test/run");
     const swept = sweepStaleEnvs(workDir);
     if (swept.removed.length) console.log(`Swept ${swept.removed.length} stale env dir(s) from ${workDir}.`);
@@ -1217,7 +1225,7 @@ async function cmdRun(args: Args): Promise<number> {
     jobs = [...targets.flatMap((target) => sequence.map((test) => ({ target, test }))), ...jobs];
   }
   // One person can't answer two terminals' questions at once: at the bench, one boot at a time.
-  const concurrency = atBench ? 1 : resolveConcurrency(args.flags["concurrency"], jobs.length);
+  const concurrency = atBench || dev ? 1 : resolveConcurrency(args.flags["concurrency"], jobs.length);
   if (concurrency > 1) {
     console.log(`Running ${jobs.length} (target × test) job(s) with concurrency ${concurrency}.`);
   }
@@ -1253,6 +1261,11 @@ async function cmdRun(args: Args): Promise<number> {
   const groupedResults = await runMatrix(groups.size, concurrency, async (i) => {
     const group = [...groups.values()][i]!;
     const isSequence = group.tests.some((test) => inSequence.has(test));
+    if (dev) {
+      const results = await runOnDevSession(runner, dev, group.tests, outDir, isSequence ? caseOptions : {});
+      for (const result of results) printResult(result);
+      return results;
+    }
     if (attachUrl) {
       if (!isSequence) {
         // A test file boots its own environment; there's none to boot against a running bench server.
@@ -1353,6 +1366,38 @@ async function cmdRun(args: Args): Promise<number> {
   if (results.some((r) => r.outcome === "failed")) return 1;
   if (failOnSkip && results.some((r) => r.outcome === "skipped")) return 1;
   return 0;
+}
+
+/** What `mc-test dev` uses of this file: the same provisioning and the same run pipeline as `run`. */
+function devHost(): DevHost {
+  return {
+    cli: fileURLToPath(import.meta.url),
+    refusal: renderedLoaderSkip,
+    open: async (matrixPath, target, beforeFirstBoot) => {
+      const matrix = loadMatrix(matrixPath);
+      const prov = matrix.provision ?? {};
+      sweepStaleEnvs(resolve(prov.workDir ?? ".mc-test/run"));
+      const provision = buildProvision(matrix, target, {
+        keep: false,
+        reuse: false,
+        shareRuntime: prov.shareRuntime !== false,
+        beforeFirstBoot,
+      });
+      if (target.driver !== "inprocess") return { provision, clientJars: [] };
+      const clientJava = await resolveClientJava(target.mc, prov);
+      const { launch } = await targetMetaFor(target, expandHome(prov.cacheDir ?? "~/.mc-test/cache"), clientJava);
+      const descriptor = defaultRegistry().list().find((d) => d.id === "inprocess")!;
+      return {
+        provision,
+        startClient: () => descriptor.create(launch),
+        clientJars: [
+          ...(launch?.mods ?? []).map((source) => ({ kind: "sut" as const, source: resolve(source) })),
+          ...(launch?.clientAgentJar ? [{ kind: "agent" as const, source: launch.clientAgentJar }] : []),
+        ],
+      };
+    },
+    run: cmdRun,
+  };
 }
 
 /**
@@ -2208,6 +2253,14 @@ commands:
                                         Explore session: run macros (judged), drive actors, read what players
                                         are told and what menus show, propose expectations (never anything else)
         (--matrix mc-test/mc-test.yml --target <id> | --agent ws://host:port/mctp [--agent-token <t>] [--scratch <dir>])
+  dev start --target <id> [--matrix mc-test.yml] [--session <name>] [--idle <minutes>]
+                                        keep one server (and rendered client) running between checks
+  dev test <stepfile.mctest.yml> [more...] | --features   run checks on it, each from a known state
+        [--reset auto|clean|none]       auto: verified reset, else a clean restart (default)
+        plus run's --out/--events/--fail-on-skip/--section/--expectation
+  dev apply [--build "<cmd>"] [--no-build]   build, then restart only the side whose jar changed
+  dev restart [--side server|client|both] · dev reset [--clean] · dev reconnect
+  dev status [--json] · dev logs [--side server|client|session] [--lines <n>] · dev stop
   validate-features [features.yml]      check a features file: ids, how (macros via GuideCheck, test files),
         [--guide <md>[,<md>]]           approval pins; with --guide, boxes ↔ expectations both ways
         [--macros <dir>] [--lang <en_us.json>]
@@ -2289,6 +2342,9 @@ async function main(): Promise<void> {
         break;
       case "crawl":
         code = await cmdCrawl(args);
+        break;
+      case "dev":
+        code = await cmdDev(args, devHost());
         break;
       default:
         console.error(`mc-test: unknown command '${command}'\n`);

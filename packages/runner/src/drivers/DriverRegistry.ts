@@ -17,6 +17,10 @@ export interface DriverHandle {
   stop: () => Promise<void>;
   /** The client's screen as a file the runner can film (`--video`), when the driver has one. */
   framebuffer?: () => string | undefined;
+  /** The process id of the client the driver launched, when it launched one. */
+  pid?: () => number | undefined;
+  /** That client's log file. */
+  logPath?: () => string | undefined;
 }
 
 /**
@@ -183,7 +187,7 @@ export function defaultRegistry(): DriverRegistry {
       const { InProcessDriver } = await import("@mc-test/driver-inprocess");
       const driver = new InProcessDriver({ ...(ctx ?? {}) });
       const { url } = await driver.start();
-      return { url, stop: () => driver.stop(), framebuffer: () => driver.framebufferFile };
+      return { url, stop: () => driver.stop(), framebuffer: () => driver.framebufferFile, pid: () => driver.pid, logPath: () => driver.logPath };
     },
   });
   registry.register({

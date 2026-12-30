@@ -22,9 +22,8 @@ import {
   writeServerProperties,
   writeOps,
   hasWorldData,
-  waitForReady,
-  stopServer,
-  spawnFromLaunch,
+  bootServer,
+  type InstalledArtifact,
   type AgentSpec,
   type AgentEndpoint,
   type ProvisionedServer,
@@ -83,6 +82,8 @@ export interface ModdedProvisionOptions {
   jvmArgs?: string[];
   /** Extra environment for the server process (e.g. `MCTEST_MACROS`, the folders `/macro` reads). */
   env?: Record<string, string>;
+  /** Called once everything is installed, before the first boot (a dev session copies the pristine dir here). */
+  beforeFirstBoot?: (instanceDir: string) => void;
 }
 
 const FABRIC_META = "https://meta.fabricmc.net/v2";
@@ -275,17 +276,22 @@ export async function provisionModded(opts: ModdedProvisionOptions): Promise<Pro
   }
 
   // SUT mods + deps → mods/.
+  const installed: InstalledArtifact[] = [];
   for (const mod of opts.mods) {
     const src = resolve(mod.path);
     if (!existsSync(src)) throw new Error(`mod not found: ${src} (build/resolve the SUT mod first)`);
-    cpSync(src, join(opts.instanceDir, "mods", mod.as ?? basename(src)));
+    const dest = join(opts.instanceDir, "mods", mod.as ?? basename(src));
+    cpSync(src, dest);
+    installed.push({ kind: "sut", source: src, dest });
   }
   // Server agent(s) → mods/ (the modded agent reads MCTEST_AGENT_PORT from the env).
   const agents = opts.agents ?? [];
   for (const agent of agents) {
     const src = resolve(agent.jarPath);
     if (!existsSync(src)) throw new Error(`agent jar not found: ${src} (build agent '${agent.name}' first)`);
-    cpSync(src, join(opts.instanceDir, "mods", basename(src)));
+    const dest = join(opts.instanceDir, "mods", basename(src));
+    cpSync(src, dest);
+    installed.push({ kind: "agent", source: src, dest });
   }
 
   // Resolve the server + build a loader-agnostic launch spec. `runtimeKey` (set for the
@@ -326,26 +332,18 @@ export async function provisionModded(opts: ModdedProvisionOptions): Promise<Pro
   }
 
   const logPath = join(opts.instanceDir, "logs", "server.log");
-  const logStream = createWriteStream(logPath);
-  const proc = spawnFromLaunch(launch);
-
-  let modLoad;
-  try {
-    const ready = await waitForReady(
-      proc,
-      logStream,
-      opts.onLog,
-      // Modded first boot downloads libraries (Fabric) / is already installed (Forge/NeoForge);
-      // give it a generous default, overridable via target.timeoutSec.
-      opts.bootTimeoutMs ?? 300000,
-      agents.map((a) => a.port),
-      { loader: fam, ...(opts.expectModIds ? { expectModIds: opts.expectModIds } : {}) },
-    );
-    modLoad = ready.modLoad;
-  } catch (err) {
-    await stopServer(proc).catch(() => {});
-    throw err;
-  }
+  opts.beforeFirstBoot?.(opts.instanceDir);
+  const booted = await bootServer({
+    launch,
+    logPath,
+    // Modded first boot downloads libraries (Fabric) / is already installed (Forge/NeoForge);
+    // give it a generous default, overridable via target.timeoutSec.
+    bootTimeoutMs: opts.bootTimeoutMs ?? 300000,
+    agentPorts: agents.map((a) => a.port),
+    ...(opts.onLog ? { onLog: opts.onLog } : {}),
+    modOpts: { loader: fam, ...(opts.expectModIds ? { expectModIds: opts.expectModIds } : {}) },
+  });
+  const modLoad = booted.modLoad;
 
   // Cold-cache first boot: publish the freshly-downloaded heavy dirs for future warm boots.
   if (publishSharedRuntime(opts.instanceDir, share)) {
@@ -364,9 +362,8 @@ export async function provisionModded(opts: ModdedProvisionOptions): Promise<Pro
     instanceDir: opts.instanceDir,
     agentEndpoints,
     ...(modLoad ? { modLoad } : {}),
-    stop: async () => {
-      await stopServer(proc);
-      await new Promise<void>((res) => logStream.end(() => res()));
-    },
+    control: booted.control,
+    installed,
+    stop: booted.stop,
   };
 }

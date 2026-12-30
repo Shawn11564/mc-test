@@ -22,6 +22,7 @@ import { tryCaptureOnFailure, type ScreenshotArtifact } from "../report/screensh
 import { artifactDirFor, baselineDirFor } from "../report/Artifacts.js";
 import { caseConfigOf, caseIdOf, toResultCase } from "../report/ResultsReporter.js";
 import type { EventStream } from "../report/EventStream.js";
+import type { InstalledArtifact, ServerControl } from "../provision/serverCommon.js";
 
 /** A live, provisioned target (the server the bot will join). */
 export interface ProvisionHandle {
@@ -42,6 +43,8 @@ export interface ProvisionHandle {
    * every case boundary, so each case's hits land in their own `.exec`.
    */
   coverage?: { afterCase: (caseId: string) => Promise<void> };
+  /** The server process and what was installed in it, for a dev session that outlives one run. */
+  server?: { control: ServerControl; installed: InstalledArtifact[]; instanceDir: string };
   stop: () => Promise<void>;
   /**
    * Optional post-run cleanup of the instance working dir (F1 hardening). Called

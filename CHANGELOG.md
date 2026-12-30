@@ -10,6 +10,24 @@ All notable changes to this project are recorded here. The format is based on
 
 ## [Unreleased]
 
+### 2026-12-29 — persistent dev sessions (`docs/PERSISTENT_DEV_PLAN.md` phases 1–3)
+- **`mc-test dev`** (`start|test|apply|restart|reset|reconnect|status|logs|stop`): keeps one server, and a rendered
+  client, running between checks. `apply` builds and restarts only the side whose jar changed. Every independent check
+  starts from a known state: an in-place reset checked against a clean boot, else a clean restart; the case's report
+  says which. New target key `dev: { build, probes, idleMinutes }`. See `docs/DEV_SESSIONS.md`.
+- Both provisioners boot through one `bootServer` (`serverCommon.ts`), which can restart a server in place.
+- **Fixed**: `world.leave` on the Fabric client agent forgot the world without closing the connection, so the server kept
+  its player. It now disconnects as the menu button does (rebuild `agent-client-fabric.jar`).
+- **Fixed**: `world.join` on the Fabric client agent answered as soon as a player object existed, while the terrain screen
+  was still up. That screen then closed whatever the test opened next: `type` found no element, or `waitForScreen` timed
+  out (3 of 4 fresh rendered runs on the Mac's VM; the likely cause of the nightly click flake). It now waits as the
+  NeoForge agent does, and a join that never finishes is an error. The Forge agent still lacks the second wait.
+- **Fixed**: the unit tests for unsupported loaders wrote a made-up 1.21.1 version file into the real client cache
+  (`~/.mc-test/cache/clients`), after which a rendered 1.21.1 client could not be provisioned there. If a client start
+  fails on `piston-data.example`, delete `versions/1.21.1/minecraft.version.json` in that folder.
+- **Fixed**: one dropped connection among a client's thousands of downloads failed the whole launch, without naming the
+  file. Downloads are tried four times, and the error names the URL.
+
 ### 2026-12-09 — rendered clients on arm64 Linux (commandcenter spec/74, the Mac homeserver's VMs)
 - **Arm64 natives**: Mojang's version JSONs ship no `natives-linux-arm64` LWJGL jars (1.21.1 has macOS and Windows
   arm64 only), and `nativesMatch` took an arch-less classifier (`natives-linux`) on any arch, so an arm64 Linux host

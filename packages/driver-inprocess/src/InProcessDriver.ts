@@ -32,6 +32,8 @@ import { leasePort, type PortLease } from "@mc-test/port-lease";
 export interface SpawnedClient {
   /** The MCTP ws url the client agent is listening on. */
   url: string;
+  /** The launched client's process id. */
+  pid?: number;
   /** Tear the client down. */
   stop: () => Promise<void>;
 }
@@ -122,6 +124,7 @@ export class InProcessDriver {
   private spawned: SpawnedClient | null = null;
   private display: DisplaySession | null = null;
   private url = "";
+  private clientLog: string | undefined;
 
   constructor(opts: InProcessLaunchOptions = {}) {
     this.opts = opts;
@@ -186,8 +189,9 @@ export class InProcessDriver {
 
     // 5) Spawn the client; scrape its readiness line for the bound MCTP port.
     const spawner = this.opts.spawn ?? defaultSpawn;
+    this.clientLog = join(client.gameDir, "client.log");
     this.spawned = await spawner(launch, {
-      logFile: join(client.gameDir, "client.log"),
+      logFile: this.clientLog,
       gameDir: client.gameDir,
       onLog: log,
     });
@@ -202,6 +206,16 @@ export class InProcessDriver {
   /** The MCTP endpoint URL (valid after `start`). */
   get endpoint(): string {
     return this.url;
+  }
+
+  /** The launched client's log file, once it has been launched. */
+  get logPath(): string | undefined {
+    return this.clientLog;
+  }
+
+  /** The launched client's process id, while it is up. */
+  get pid(): number | undefined {
+    return this.spawned?.pid;
   }
 
   /** The client's screen as an XWD file, when it can be filmed (`filmable` on a managed Xvfb). */
@@ -310,6 +324,7 @@ export async function defaultSpawn(launch: ClientLaunch, ctx: SpawnContext): Pro
 
   return {
     url: `ws://127.0.0.1:${port}/mctp`,
+    ...(child.pid !== undefined ? { pid: child.pid } : {}),
     stop: () => stopClientProcess(child, logStream, onLog, ctx.gameDir),
   };
 }

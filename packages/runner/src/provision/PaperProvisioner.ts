@@ -19,9 +19,8 @@ import {
   writeOps,
   writeServerProperties,
   hasWorldData,
-  waitForReady,
-  stopServer,
-  spawnFromLaunch,
+  bootServer,
+  type InstalledArtifact,
   type AgentSpec,
   type AgentEndpoint,
   type ProvisionedServer,
@@ -75,6 +74,8 @@ export interface PaperProvisionOptions {
   jvmArgs?: string[];
   /** Extra environment for the server process (e.g. `MCTEST_MACROS`, the folders `/macro` reads). */
   env?: Record<string, string>;
+  /** Called once everything is installed, before the first boot (a dev session copies the pristine dir here). */
+  beforeFirstBoot?: (instanceDir: string) => void;
 }
 
 interface PaperBuild {
@@ -214,10 +215,13 @@ export async function provisionPaper(opts: PaperProvisionOptions): Promise<Provi
     cpSync(opts.worldSnapshotPath, join(opts.instanceDir, level), { recursive: true });
   }
 
+  const installed: InstalledArtifact[] = [];
   for (const plugin of opts.plugins) {
     const src = resolve(plugin.path);
     if (!existsSync(src)) throw new Error(`plugin not found: ${src} (build the SUT first — plugin jars are not committed)`);
-    cpSync(src, join(opts.instanceDir, "plugins", plugin.as ?? basename(src)));
+    const dest = join(opts.instanceDir, "plugins", plugin.as ?? basename(src));
+    cpSync(src, dest);
+    installed.push({ kind: "sut", source: src, dest });
   }
 
   // Install each server agent (M3): drop its jar into plugins/ and write its
@@ -227,7 +231,9 @@ export async function provisionPaper(opts: PaperProvisionOptions): Promise<Provi
   for (const agent of agents) {
     const src = resolve(agent.jarPath);
     if (!existsSync(src)) throw new Error(`agent jar not found: ${src} (build agent '${agent.name}' first)`);
-    cpSync(src, join(opts.instanceDir, "plugins", basename(src)));
+    const dest = join(opts.instanceDir, "plugins", basename(src));
+    cpSync(src, dest);
+    installed.push({ kind: "agent", source: src, dest });
     const agentConfigDir = join(opts.instanceDir, "plugins", "mc-test-agent");
     mkdirSync(agentConfigDir, { recursive: true });
     writeFileSync(join(agentConfigDir, "config.yml"), `port: ${agent.port}\n`);
@@ -245,29 +251,22 @@ export async function provisionPaper(opts: PaperProvisionOptions): Promise<Provi
   if (share.mode === "warm") console.log("  ↻ reusing shared runtime cache (skipped libraries/cache/versions download)");
 
   const logPath = join(opts.instanceDir, "logs", "server.log");
-  const logStream = createWriteStream(logPath);
-  const proc = spawnFromLaunch({
-    kind: "jar",
-    java: opts.javaPath ?? "java",
-    jvmArgs: ["-Xms1G", "-Xmx2G", ...(opts.jvmArgs ?? [])],
-    jar,
-    programArgs: ["nogui"],
-    cwd: opts.instanceDir,
-    ...(opts.env && Object.keys(opts.env).length ? { env: opts.env } : {}),
+  opts.beforeFirstBoot?.(opts.instanceDir);
+  const booted = await bootServer({
+    launch: {
+      kind: "jar",
+      java: opts.javaPath ?? "java",
+      jvmArgs: ["-Xms1G", "-Xmx2G", ...(opts.jvmArgs ?? [])],
+      jar,
+      programArgs: ["nogui"],
+      cwd: opts.instanceDir,
+      ...(opts.env && Object.keys(opts.env).length ? { env: opts.env } : {}),
+    },
+    logPath,
+    bootTimeoutMs: opts.bootTimeoutMs ?? 240000,
+    agentPorts: agents.map((agent) => agent.port),
+    ...(opts.onLog ? { onLog: opts.onLog } : {}),
   });
-
-  try {
-    await waitForReady(
-      proc,
-      logStream,
-      opts.onLog,
-      opts.bootTimeoutMs ?? 240000,
-      agents.map((agent) => agent.port),
-    );
-  } catch (err) {
-    await stopServer(proc).catch(() => {});
-    throw err;
-  }
 
   // Cold-cache first boot: publish the freshly-downloaded heavy dirs so the next run
   // of this build goes warm. Best-effort + single-publisher (see publishSharedRuntime).
@@ -275,7 +274,7 @@ export async function provisionPaper(opts: PaperProvisionOptions): Promise<Provi
     console.log("  ↻ published runtime cache for reuse by future runs");
   }
 
-  // Each agent listens on its assigned port at the canonical MCTP path. waitForReady above only
+  // Each agent listens on its assigned port at the canonical MCTP path. bootServer above only
   // resolves once every agent has logged "MCTP listening on :PORT", so each endpoint is bound.
   const agentEndpoints: AgentEndpoint[] = agents.map((agent) => ({
     name: agent.name,
@@ -288,12 +287,8 @@ export async function provisionPaper(opts: PaperProvisionOptions): Promise<Provi
     logPath,
     instanceDir: opts.instanceDir,
     agentEndpoints,
-    stop: async () => {
-      await stopServer(proc);
-      // Await the log stream's close so its file handle is released before any
-      // post-run cleanup tries to remove the instance dir (matters on Windows,
-      // where an open handle blocks rmSync).
-      await new Promise<void>((res) => logStream.end(() => res()));
-    },
+    control: booted.control,
+    installed,
+    stop: booted.stop,
   };
 }

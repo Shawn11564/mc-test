@@ -60,6 +60,7 @@ const KNOWN_TARGET_KEYS = [
   "jvmArgs",
   "coverage",
   "macros",
+  "dev",
 ];
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -114,6 +115,11 @@ function checkTarget(t: unknown, path: string, warnings: string[]): void {
   }
   checkWorld(t["world"], `${path}.world`, warnings);
   checkKeys(t["coverage"], ["includes", "excludes"], `${path}.coverage`, warnings);
+  checkKeys(t["dev"], ["build", "probes", "idleMinutes"], `${path}.dev`, warnings);
+  const probes = isPlainObject(t["dev"]) ? t["dev"]["probes"] : undefined;
+  for (const [i, p] of (Array.isArray(probes) ? probes : []).entries()) {
+    checkKeys(p, ["query", "plugin", "args", "block"], `${path}.dev.probes[${i}]`, warnings);
+  }
 }
 
 /** Collect `dotted.path` warnings for every key in `doc` unknown to the real `mc-test.yml` schema. */

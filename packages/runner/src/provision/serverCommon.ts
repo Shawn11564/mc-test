@@ -6,7 +6,7 @@
  * loader-agnostic `spawnFromLaunch`. Extracted so the modded path reuses the exact
  * same isolation/determinism/readiness discipline as the Paper path.
  */
-import { writeFileSync, existsSync, readdirSync, type WriteStream } from "node:fs";
+import { writeFileSync, existsSync, readdirSync, createWriteStream, type WriteStream } from "node:fs";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -43,7 +43,42 @@ export interface ProvisionedServer {
   agentEndpoints: AgentEndpoint[];
   /** Boot-log mod-load detection result (F5), when the target declared `expectMods`. */
   modLoad?: ModLoad;
+  /** The running process: its pid, a restart in place, its console (a dev session's surface). */
+  control: ServerControl;
+  /** Every plugin/mod/agent jar copied into the server, and where it came from. */
+  installed: InstalledArtifact[];
   stop: () => Promise<void>;
+}
+
+/** One jar the provisioner copied into the server dir. */
+export interface InstalledArtifact {
+  kind: "sut" | "agent";
+  /** Absolute path of the built/resolved jar. */
+  source: string;
+  /** Absolute path of its copy in the server dir. */
+  dest: string;
+}
+
+/** How long each part of a restart took, and whether the old process saved and exited by itself. */
+export interface RestartTimings {
+  stopMs: number;
+  betweenMs: number;
+  bootMs: number;
+  cleanStop: boolean;
+}
+
+/** One server process on a fixed directory and fixed ports, restartable in place. */
+export interface ServerControl {
+  readonly pid: number | undefined;
+  readonly running: boolean;
+  /** Stop (when running), run `between` while it is down, and boot again on the same dir and ports. */
+  restart: (between?: () => void | Promise<void>) => Promise<RestartTimings>;
+  /** Type one line on the server's console. */
+  command: (line: string) => void;
+  /** The first console match after this call, or undefined at the timeout. */
+  waitForLog: (pattern: RegExp, timeoutMs: number) => Promise<RegExpExecArray | undefined>;
+  /** Called when the process exits without `stop` or `restart` asking for it. */
+  onUnexpectedExit: (listener: (code: number | null) => void) => void;
 }
 
 // Runner-owned keys a target's serverProps cannot override (ENVIRONMENTS.md §2.7).
@@ -273,9 +308,13 @@ export function waitForReady(
   });
 }
 
-/** Gracefully stop a server process (console `stop`, then SIGKILL after 15s). */
-export async function stopServer(proc: ChildProcess): Promise<void> {
-  if (proc.exitCode !== null || proc.signalCode !== null) return;
+/**
+ * Gracefully stop a server process (console `stop`, then SIGKILL after 15s). Resolves
+ * whether it exited by itself: a killed server may not have saved its world.
+ */
+export async function stopServer(proc: ChildProcess): Promise<boolean> {
+  if (proc.exitCode !== null || proc.signalCode !== null) return true;
+  let clean = true;
   try {
     proc.stdin?.write("stop\n");
   } catch {
@@ -283,6 +322,7 @@ export async function stopServer(proc: ChildProcess): Promise<void> {
   }
   await new Promise<void>((res) => {
     const timer = setTimeout(() => {
+      clean = false;
       try {
         proc.kill("SIGKILL");
       } catch {
@@ -295,6 +335,7 @@ export async function stopServer(proc: ChildProcess): Promise<void> {
       res();
     });
   });
+  return clean;
 }
 
 /**
@@ -326,4 +367,104 @@ export function spawnFromLaunch(launch: LaunchSpec): ChildProcess {
     stdio: ["pipe", "pipe", "pipe"],
     ...(launch.env ? { env: { ...process.env, ...launch.env } } : {}),
   });
+}
+
+/** What `bootServer` needs to boot a server, and to boot the same one again. */
+export interface BootOptions {
+  launch: LaunchSpec;
+  logPath: string;
+  bootTimeoutMs: number;
+  agentPorts: number[];
+  onLog?: (line: string) => void;
+  modOpts?: { expectModIds?: string[]; loader?: string };
+}
+
+/** Boot a server and keep hold of its process: resolves once it (and every agent) is ready. */
+export async function bootServer(
+  opts: BootOptions,
+): Promise<{ control: ServerControl; modLoad?: ModLoad; stop: () => Promise<void> }> {
+  let proc: ChildProcess | undefined;
+  let logStream: WriteStream | undefined;
+  let expected = false;
+  const exitListeners = new Set<(code: number | null) => void>();
+  const logListeners = new Set<(chunk: string) => void>();
+  const onLog = (chunk: string): void => {
+    opts.onLog?.(chunk);
+    for (const listener of [...logListeners]) listener(chunk);
+  };
+  const running = (): boolean => proc !== undefined && proc.exitCode === null && proc.signalCode === null;
+  const closeLog = async (): Promise<void> => {
+    const stream = logStream;
+    logStream = undefined;
+    // Await the close so the handle is released before anything removes the dir (Windows).
+    if (stream) await new Promise<void>((res) => stream.end(() => res()));
+  };
+  const boot = async (flags: "w" | "a"): Promise<ModLoad | undefined> => {
+    logStream = createWriteStream(opts.logPath, { flags });
+    const child = spawnFromLaunch(opts.launch);
+    proc = child;
+    expected = false;
+    // A command typed as the process dies must not take the runner down with EPIPE.
+    child.stdin?.on("error", () => {});
+    child.once("exit", (code) => {
+      if (!expected && proc === child) for (const listener of [...exitListeners]) listener(code);
+    });
+    try {
+      return (await waitForReady(child, logStream, onLog, opts.bootTimeoutMs, opts.agentPorts, opts.modOpts ?? {})).modLoad;
+    } catch (err) {
+      expected = true;
+      await stopServer(child).catch(() => false);
+      await closeLog();
+      throw err;
+    }
+  };
+  const halt = async (): Promise<boolean> => {
+    expected = true;
+    const clean = proc ? await stopServer(proc) : true;
+    await closeLog();
+    return clean;
+  };
+
+  const modLoad = await boot("w");
+  const control: ServerControl = {
+    get pid() {
+      return running() ? proc?.pid : undefined;
+    },
+    get running() {
+      return running();
+    },
+    restart: async (between) => {
+      const t0 = Date.now();
+      const cleanStop = await halt();
+      const t1 = Date.now();
+      await between?.();
+      const t2 = Date.now();
+      await boot("a");
+      return { stopMs: t1 - t0, betweenMs: t2 - t1, bootMs: Date.now() - t2, cleanStop };
+    },
+    command: (line) => {
+      if (!running()) throw new Error("the server is not running");
+      proc!.stdin?.write(`${line}\n`);
+    },
+    waitForLog: (pattern, timeoutMs) =>
+      new Promise((res) => {
+        let seen = "";
+        const done = (match: RegExpExecArray | undefined): void => {
+          clearTimeout(timer);
+          logListeners.delete(listener);
+          res(match);
+        };
+        const listener = (chunk: string): void => {
+          seen += chunk;
+          const match = pattern.exec(seen);
+          if (match) done(match);
+        };
+        const timer = setTimeout(() => done(undefined), timeoutMs);
+        logListeners.add(listener);
+      }),
+    onUnexpectedExit: (listener) => {
+      exitListeners.add(listener);
+    },
+  };
+  return { control, ...(modLoad ? { modLoad } : {}), stop: async () => { await halt(); } };
 }
