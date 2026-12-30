@@ -1,0 +1,6 @@
+name: dev-leaves-item
+requires: { command: true }
+steps:
+  - join: { username: Tester }
+  - command: "give @s minecraft:diamond 1"
+  - waitForChat: { contains: "Gave 1", timeoutMs: 10000 }

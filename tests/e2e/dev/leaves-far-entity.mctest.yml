@@ -1,0 +1,9 @@
+name: dev-leaves-far-entity
+requires: { command: true }
+steps:
+  - join: { username: Tester }
+  - command: "gamemode creative"
+  - command: "tp @s 3000 -50 3000"
+  - wait: 1500
+  - command: "summon minecraft:armor_stand 3000 -60 3000"
+  - waitForChat: { contains: "Summoned new Armor Stand", timeoutMs: 10000 }

@@ -1,0 +1,10 @@
+# Passes only if nothing is left where leaves-far-entity.mctest.yml put its armor stand.
+name: dev-no-far-entity
+requires: { command: true }
+steps:
+  - join: { username: Tester }
+  - command: "gamemode creative"
+  - command: "tp @s 3000 -50 3000"
+  - wait: 2500 # an entity shows up a moment after its chunk does
+  - command: "execute unless entity @e[type=minecraft:armor_stand] run say DEV_NO_FAR_STAND"
+  - waitForChat: { contains: "DEV_NO_FAR_STAND", timeoutMs: 5000 }

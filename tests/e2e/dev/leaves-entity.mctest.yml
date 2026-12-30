@@ -1,0 +1,7 @@
+# Not an animal: the runner's spawn-animals=false makes the server drop those by itself.
+name: dev-leaves-entity
+requires: { command: true }
+steps:
+  - join: { username: Tester }
+  - command: "summon minecraft:armor_stand ~ ~ ~"
+  - waitForChat: { contains: "Summoned new Armor Stand", timeoutMs: 10000 }
