@@ -7,13 +7,16 @@
 import type { Readable, Writable } from "node:stream";
 import { createInterface } from "node:readline";
 
+/** What a tool answers with, when plain text won't do. */
+export type McpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+
 export interface McpTool {
   name: string;
   description: string;
   /** JSON Schema of the arguments (`type: "object"`). */
   inputSchema: Record<string, unknown>;
-  /** The tool's answer, as text for the model. A thrown error becomes an `isError` result, never a crash. */
-  run(args: Record<string, unknown>): Promise<string>;
+  /** The tool's answer for the model, usually text. A thrown error becomes an `isError` result, never a crash. */
+  run(args: Record<string, unknown>): Promise<string | McpContent[]>;
 }
 
 export interface McpServerInfo {
@@ -60,8 +63,8 @@ export function serveMcp(tools: McpTool[], info: McpServerInfo, input: Readable,
         const tool = tools.find((t) => t.name === name);
         if (!tool) return fail(req.id, -32602, `no tool named ${name}`);
         try {
-          const text = await tool.run((req.params?.["arguments"] as Record<string, unknown> | undefined) ?? {});
-          return reply(req.id, { content: [{ type: "text", text }] });
+          const answer = await tool.run((req.params?.["arguments"] as Record<string, unknown> | undefined) ?? {});
+          return reply(req.id, { content: typeof answer === "string" ? [{ type: "text", text: answer }] : answer });
         } catch (err) {
           return reply(req.id, { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true });
         }

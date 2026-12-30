@@ -3,13 +3,13 @@
  * (`fakeServer.mjs`). The real-server proof is `tests/e2e/run-dev-session.mjs`.
  */
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { onTestFinished, afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { baselineDirFor, saveBaseline, storedEntityChunks } from "../src/dev/Baseline.js";
 import { callSession, clearDeadSession, processAlive, serveSession, type SessionFile } from "../src/dev/Control.js";
 import { shellCommand } from "../src/dev/DevCli.js";
@@ -17,6 +17,9 @@ import { DevRefusal, DevSession, type DevSessionOptions } from "../src/dev/DevSe
 import { runOnDevSession, type DevRun } from "../src/dev/DevRun.js";
 import { defaultRegistry, type DriverHandle } from "../src/drivers/DriverRegistry.js";
 import { Runner, type ProvisionHandle } from "../src/engine/Runner.js";
+import { SwapAgent } from "../src/dev/hotswap/SwapAgent.js";
+import { changedSince } from "../src/dev/Sources.js";
+import { buildJar, hasJavac } from "./javaBuild.js";
 import type { NormalizedTest } from "../src/model/Step.js";
 import { bootServer, findFreePort } from "../src/provision/serverCommon.js";
 import { MockAgent } from "./mockAgent.js";
@@ -306,9 +309,13 @@ describe("applying a build", () => {
     expect(session.status().server).toMatchObject({ pid, running: true });
   });
 
-  it("reports a plugin that fails to load", async () => {
+  it("reports a plugin that fails to load, also when the log reaches the disk late", async () => {
     const session = await open();
     writeFileSync(join(root, "sut.jar"), "broken");
+    const { write, writev } = fs;
+    const late = (real: (...args: unknown[]) => void) => (...args: unknown[]) => void setTimeout(() => real(...args), 100);
+    Object.assign(fs, { write: late(write as never), writev: late(writev as never) });
+    onTestFinished(() => void Object.assign(fs, { write, writev }));
     expect((await session.apply()).bootErrors).toEqual([expect.stringContaining("Error occurred while enabling Sut")]);
   });
 
@@ -322,6 +329,163 @@ describe("applying a build", () => {
     writeFileSync(join(root, "sut.jar"), "build 3");
     expect(await session.apply()).toMatchObject({ action: "server", bootErrors: [] });
     expect(session.status().server.running).toBe(true);
+  });
+});
+
+describe.skipIf(!hasJavac)("hot-swapping a build", () => {
+  const STUBS = {
+    "org/bukkit/event/EventHandler.java": "package org.bukkit.event; public @interface EventHandler {}",
+    "org/bukkit/event/player/PlayerJoinEvent.java": "package org.bukkit.event.player; public class PlayerJoinEvent {}",
+    "org/bukkit/event/entity/EntityDamageEvent.java": "package org.bukkit.event.entity; public class EntityDamageEvent {}",
+  };
+  let builds: string;
+  const compiled = new Map<string, Promise<Buffer>>();
+  const jar = (hit: number, join = 1, more = ""): Promise<Buffer> => {
+    const key = `${hit} ${join} ${more}`;
+    if (!compiled.has(key)) compiled.set(key, compile(hit, join, more));
+    return compiled.get(key)!;
+  };
+  beforeAll(async () => {
+    builds = mkdtempSync(join(tmpdir(), "mct-jars-"));
+    await Promise.all([jar(1), jar(2), jar(3), jar(2, 2), jar(2, 1, "int extra;")]);
+  }, 60_000);
+  afterAll(() => rmSync(builds, { recursive: true, force: true, maxRetries: 5 }));
+  const compile = (hit: number, join: number, more: string): Promise<Buffer> =>
+    buildJar(
+      builds,
+      {
+        "Hits.java": `import org.bukkit.event.*; public class Hits { ${more}
+          @EventHandler public void onHit(org.bukkit.event.entity.EntityDamageEvent e) { System.out.println(${hit}); }
+          @EventHandler public void onJoin(org.bukkit.event.player.PlayerJoinEvent e) { System.out.println(${join}); } }`,
+      },
+      STUBS,
+    );
+  /** The JVM's side: what it was asked, and an error to answer with. The real one is agents/hotswap. */
+  class FakeAgent extends SwapAgent {
+    asked: string[] = [];
+    fails: { check?: string; swap?: string } = {};
+    resets = 0;
+    constructor() {
+      super(join(root, "hotswap"), "x.jar");
+    }
+    override reset(): void {
+      this.resets = (this.resets ?? 0) + 1;
+    }
+    override async check(): Promise<void> {
+      this.asked.push("check");
+      if (this.fails.check) throw new Error(this.fails.check);
+    }
+    override async swap(): Promise<void> {
+      this.asked.push("swap");
+      if (this.fails.swap) throw new Error(this.fails.swap);
+    }
+  }
+  async function hot(over: Partial<DevSessionOptions> = {}): Promise<{ session: DevSession; agent: FakeAgent }> {
+    writeFileSync(join(root, "sut.jar"), await jar(1));
+    const agent = new FakeAgent();
+    return { session: await open({ hotSwap: { server: agent, rules: {}, bukkit: true }, ...over }), agent };
+  }
+
+  it("keeps the process, and boots the swapped build at the next clean restart", async () => {
+    const { session, agent } = await hot();
+    const { pid, instanceDir } = session.status().server;
+    const build = await jar(2);
+    writeFileSync(join(root, "sut.jar"), build);
+    expect(await session.apply({ build: 5 })).toMatchObject({ action: "hot-swap", classes: ["Hits"], triggers: ["EntityDamageEvent runs Hits#onHit"], timings: { build: 5 } });
+    expect(agent.asked).toEqual(["check", "swap"]);
+    expect(session.status().server).toMatchObject({ pid, boots: 1 });
+    expect(session.status().artifacts[0]).toMatchObject({ how: "hot swap", stale: false });
+    // The running server has the old jar open, so that one stays as it is.
+    expect(readFileSync(join(instanceDir, "plugins", "sut.jar")).equals(build)).toBe(false);
+    expect((await check(session)).reason).toContain("1 class(es) were hot-swapped");
+
+    const resets = agent.resets;
+    expect(await session.reset(true)).toMatchObject({ action: "clean-restart", verified: true });
+    expect(readFileSync(join(instanceDir, "plugins", "sut.jar")).equals(build)).toBe(true);
+    expect(agent.resets).toBe(resets + 1);
+    expect(session.status().artifacts[0]).toMatchObject({ how: "boot", stale: false });
+    expect((await check(session)).reason).not.toContain("hot-swapped");
+    expect(await session.apply()).toMatchObject({ action: "none" });
+  });
+
+  it.each([
+    ["the code doesn't allow it", {}, "int extra;", /gained, lost or changed a field/, []],
+    ["the JVM runs something else than the old jar", { check: "not the jar" }, "", /not the jar/, ["check"]],
+    ["the JVM refuses", { swap: "refused" }, "", /refused/, ["check", "swap"]],
+  ])("restarts, and says why, when %s", async (_name, fails, more, why, asked) => {
+    const { session, agent } = await hot();
+    agent.fails = fails;
+    writeFileSync(join(root, "sut.jar"), await jar(2, 1, more));
+    expect(await session.apply()).toMatchObject({ action: "server", notSwapped: expect.stringMatching(why) });
+    expect(agent.asked).toEqual(asked);
+    expect(session.status().server.boots).toBe(2);
+    expect(session.status().artifacts[0]).toMatchObject({ how: "boot", stale: false });
+  });
+
+  it("restarts when asked to, and when hot swap is off", async () => {
+    const { session } = await hot();
+    writeFileSync(join(root, "sut.jar"), await jar(2));
+    expect(await session.apply({}, { restart: true })).toMatchObject({ action: "server", notSwapped: "a restart was asked for" });
+    const off = await open();
+    writeFileSync(join(root, "sut.jar"), await jar(3));
+    expect(await off.apply()).toMatchObject({ action: "server" });
+  });
+
+  it("puts a client back in the world when join code changed, and leaves it alone otherwise", async () => {
+    const client = new MockAgent();
+    const { url } = await client.start();
+    const { calls } = client;
+    const { session } = await hot({ startClient: async () => ({ url, stop: async () => {} }) });
+    session.beginTests(process.pid);
+    await session.prepare("auto");
+    session.endTests(process.pid);
+    writeFileSync(join(root, "sut.jar"), await jar(2));
+    expect(await session.apply()).not.toHaveProperty("rejoined");
+    expect(calls).not.toContain("world.leave");
+    writeFileSync(join(root, "sut.jar"), await jar(2, 2));
+    const rejoining = session.apply();
+    await until(() => calls.includes("world.join"));
+    handle.server!.control.command("players 1");
+    expect(await rejoining).toMatchObject({ action: "hot-swap", rejoined: true });
+    expect(calls.filter((c) => c.startsWith("world."))).toEqual(["world.leave", "world.join"]);
+  });
+});
+
+describe("knowing whether the source is newer than the build", () => {
+  it("finds an edit that was never built, in shipped source only", async () => {
+    const at = (path: string, seconds: number): void => {
+      mkdirSync(join(root, path, ".."), { recursive: true });
+      writeFileSync(join(root, path), "");
+      utimesSync(join(root, path), seconds, seconds);
+    };
+    at("mod/src/main/java/A.java", 100);
+    at("mod/src/test/java/ATest.java", 300);
+    at("mod/build/src/main/B.java", 300);
+    at("notes/src/other/C.java", 300);
+    expect(changedSince(150_000, root)).toBeUndefined();
+    at("mod/src/client/java/D.java", 200);
+    expect(changedSince(150_000, root)?.replaceAll("\\", "/")).toBe("mod/src/client/java/D.java");
+    expect(changedSince(150_000, root, ["mod/src/main"])).toBeUndefined();
+    expect(changedSince(150_000, root, [])).toBeUndefined();
+  });
+
+  it("counts a build from when it began, and a new session's from its jar", async () => {
+    const session = await open();
+    expect(session.status().builtAt).toBe(statSync(join(root, "sut.jar")).mtimeMs);
+    await session.apply({}, { builtAt: 1234 });
+    expect(session.status().builtAt).toBe(1234);
+  });
+});
+
+describe("looking at a live session", () => {
+  it("reads the probes beside their clean values, and changes nothing", async () => {
+    const session = await open();
+    await check(session, "region Stale");
+    const [probe] = (await session.inspect({ query: { query: "regions.count" } })).probes;
+    expect(probe!.now).not.toEqual(probe!.clean);
+    expect(session.status()).toMatchObject({ state: "used", server: { boots: 1 } });
+    await expect(session.inspect({ screen: true })).rejects.toThrow(/no rendered client/);
+    await expect(session.screenshot()).rejects.toThrow(DevRefusal);
   });
 });
 
@@ -375,7 +539,7 @@ describe.runIf(process.platform === "linux")("a session whose process died", () 
 
 it("skips a case that needs its own boot, with the reason", async () => {
   const session = await open();
-  const dev = { target: { id: "t", loader: "paper", mc: "1.20.4" }, status: session.status() } as unknown as DevRun;
+  const dev = { target: { id: "t", loader: "paper", mc: "1.20.4" }, status: session.status(), results: [] } as unknown as DevRun;
   const test = { name: "x", steps: [], matrixCase: { id: "c", config: {}, coverage: "grid", environmentKey: "mc=1.21", setup: [] } } as unknown as NormalizedTest;
   expect(await runOnDevSession(new Runner(defaultRegistry()), dev, [test], root, {})).toMatchObject([{ outcome: "skipped", skip: { reason: "NEEDS_OWN_BOOT" } }]);
 });

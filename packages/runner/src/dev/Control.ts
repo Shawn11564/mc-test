@@ -7,7 +7,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { join, resolve } from "node:path";
-import { DevRefusal, type DevSession, type ResetMode, type Side } from "./DevSession.js";
+import { DevRefusal, type DevSession, type InspectRequest, type ResetMode, type Side } from "./DevSession.js";
 
 /** What a `dev` command needs to find a session. */
 export interface SessionFile {
@@ -152,11 +152,18 @@ export async function serveSession(session: DevSession, idleMs: number): Promise
       case "reset":
         return session.reset(body["clean"] === true);
       case "apply":
-        return session.apply(body["built"] as Record<string, number>);
+        return session.apply(body["built"] as Record<string, number>, {
+          restart: body["restart"] === true,
+          ...(typeof body["builtAt"] === "number" ? { builtAt: body["builtAt"] } : {}),
+        });
       case "restart":
         return session.restart(body["side"] as Side | "both");
       case "reconnect":
         return session.reconnect();
+      case "inspect":
+        return session.inspect(body as InspectRequest);
+      case "screenshot":
+        return session.screenshot();
       case "stop":
         if (session.testing && body["force"] !== true) throw new DevRefusal("checks are running on this session (--force stops it anyway)");
         return undefined;

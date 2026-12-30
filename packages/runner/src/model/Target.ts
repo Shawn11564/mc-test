@@ -246,6 +246,13 @@ export interface DevConfig {
   probes?: DevProbe[];
   /** Named fixtures that put the SUT's own state back, run before the probes are compared. */
   reset?: DevResetFixture[];
+  /**
+   * Opt in to replacing code in the running JVMs when an edit allows it. The lists correct what the code
+   * itself shows: methods (`com.example.Foo#bar`, `*` for any characters) that every use runs anew, or that startup runs.
+   */
+  hotSwap?: boolean | { live?: string[]; startup?: string[] };
+  /** What the build reads, relative to the working directory: `dev test` refuses to run when one of these files is newer than the build. Default: every `src/main`, `src/client`, `src/server` and `src/common`. */
+  sources?: string[];
   /** Stop the session after this many minutes without a command. Default 30. */
   idleMinutes?: number;
 }

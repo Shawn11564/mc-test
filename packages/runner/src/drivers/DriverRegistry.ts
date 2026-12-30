@@ -43,6 +43,8 @@ export interface DriverLaunchContext {
   windowSize?: string;
   /** Start the client on a display it can be filmed from (`--video`, commandcenter spec/53). */
   filmable?: boolean;
+  /** Extra options for the client's JVM (a dev session's hot-swap agent). */
+  jvmArgs?: string[];
   /**
    * `java` executable to launch the rendered client with. The client's LWJGL build is MC-version
    * specific (e.g. LWJGL 3.3.1 in MC ≤1.20.x SIGSEGVs on Java 21 — "Unsupported JNI version"), so the

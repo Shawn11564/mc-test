@@ -241,7 +241,10 @@ function parseArgs(argv: string[]): Args {
     // value — this lets `--all -j 4` parse `all=true` rather than eating `-j`.
     const takesValue = (next: string | undefined): next is string =>
       next !== undefined && !next.startsWith("-");
-    if (a.startsWith("--")) {
+    if (/^--[\w-]+=/.test(a)) {
+      // `--key=value`: the only way to give a value that starts with `-`.
+      flags[a.slice(2, a.indexOf("="))] = a.slice(a.indexOf("=") + 1);
+    } else if (a.startsWith("--")) {
       const key = a.slice(2);
       const next = argv[i + 1];
       if (takesValue(next)) {
@@ -410,6 +413,8 @@ interface RunOpts {
   coverage?: Map<string, TargetCoverage>;
   /** `--video`: start rendered clients on a display they can be filmed from. */
   filmable?: boolean;
+  /** Extra options for the server's JVM (a dev session's hot-swap agent). */
+  jvmArgs?: string[];
   /** A dev session copies the installed, never-booted server dir here (its clean state). */
   beforeFirstBoot?: (instanceDir: string) => void;
 }
@@ -528,7 +533,7 @@ function buildProvision(
     // Coverage (spec/50 §4.3): the JaCoCo agent rides on the server's JVM options, on its own port.
     const capture = coverage ? await coverage.newBoot() : undefined;
     activeCapture = capture;
-    const jvmArgs = [...(target.jvmArgs ?? []), ...(capture ? [capture.jvmArg] : [])];
+    const jvmArgs = [...(target.jvmArgs ?? []), ...(runOpts.jvmArgs ?? []), ...(capture ? [capture.jvmArg] : [])];
     const env = macrosEnv(target);
     let server: Awaited<ReturnType<typeof provisionServer>>;
     try {
@@ -1373,7 +1378,8 @@ function devHost(): DevHost {
   return {
     cli: fileURLToPath(import.meta.url),
     refusal: renderedLoaderSkip,
-    open: async (matrixPath, target, beforeFirstBoot) => {
+    hotSwapJar: resolve(REPO_ROOT, "agents/hotswap/build/libs/mc-test-hotswap.jar"),
+    open: async (matrixPath, target, { beforeFirstBoot, serverJvmArgs, clientJvmArgs }) => {
       const matrix = loadMatrix(matrixPath);
       const prov = matrix.provision ?? {};
       sweepStaleEnvs(resolve(prov.workDir ?? ".mc-test/run"));
@@ -1381,15 +1387,18 @@ function devHost(): DevHost {
         keep: false,
         reuse: false,
         shareRuntime: prov.shareRuntime !== false,
+        jvmArgs: serverJvmArgs,
         beforeFirstBoot,
       });
-      if (target.driver !== "inprocess") return { provision, clientJars: [] };
+      const bukkit = !!target.server?.paper || loaderFamily(target.loader) === "bukkit";
+      if (target.driver !== "inprocess") return { provision, clientJars: [], bukkit };
       const clientJava = await resolveClientJava(target.mc, prov);
       const { launch } = await targetMetaFor(target, expandHome(prov.cacheDir ?? "~/.mc-test/cache"), clientJava);
       const descriptor = defaultRegistry().list().find((d) => d.id === "inprocess")!;
       return {
         provision,
-        startClient: () => descriptor.create(launch),
+        bukkit,
+        startClient: () => descriptor.create({ ...launch, jvmArgs: clientJvmArgs }),
         clientJars: [
           ...(launch?.mods ?? []).map((source) => ({ kind: "sut" as const, source: resolve(source) })),
           ...(launch?.clientAgentJar ? [{ kind: "agent" as const, source: launch.clientAgentJar }] : []),
@@ -2258,9 +2267,13 @@ commands:
   dev test <stepfile.mctest.yml> [more...] | --features   run checks on it, each from a known state
         [--reset auto|clean|none]       auto: verified reset, else a clean restart (default)
         plus run's --out/--events/--fail-on-skip/--section/--expectation
-  dev apply [--build "<cmd>"] [--no-build]   build, then restart only the side whose jar changed
+  dev apply [--build "<cmd>"] [--no-build] [--restart]   build, then load the edit: hot swap where dev.hotSwap
+                                        allows it, else restart only the side whose jar changed
   dev restart [--side server|client|both] · dev reset [--clean] · dev reconnect
-  dev status [--json] · dev logs [--side server|client|session] [--lines <n>] · dev stop
+  dev inspect [--query <q>] [--plugin <p>] [--args <json>] [--block=x,y,z] [--entities=x,y,z,radius] [--screen]
+  dev screenshot · dev status · dev logs [--side server|client|session] [--lines <n>] [--since-change] · dev stop
+        every dev command takes [--session <name>] and [--json]
+  dev mcp [--matrix mc-test.yml]        the same commands as MCP tools on stdio, for an agent
   validate-features [features.yml]      check a features file: ids, how (macros via GuideCheck, test files),
         [--guide <md>[,<md>]]           approval pins; with --guide, boxes ↔ expectations both ways
         [--macros <dir>] [--lang <en_us.json>]

@@ -103,6 +103,8 @@ function labelEq(a: string | undefined, b: string | undefined): boolean {
 }
 
 export class MockAgent {
+  /** Every method asked for, in order. */
+  readonly calls: string[] = [];
   private wss: WebSocketServer | null = null;
   private url = "";
   private readonly caps: string[];
@@ -214,6 +216,7 @@ export class MockAgent {
       return;
     }
     if (req.id === undefined || req.method === undefined) return;
+    this.calls.push(req.method);
     try {
       const result = this.dispatch(req.method, req.params ?? {});
       ws.send(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));

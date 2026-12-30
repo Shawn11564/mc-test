@@ -13,6 +13,8 @@ export interface DevRun {
   status: DevStatus;
   /** Bring the session to a known state; called before every independent check. */
   prepare: () => Promise<ResetOutcome>;
+  /** Every result, as it comes in. */
+  results: TestResult[];
 }
 
 /** The default drivers, with the in-process one replaced by the client that is already running. */
@@ -55,7 +57,7 @@ export async function runOnDevSession(
   };
   if (tests.some((test) => test.matrixCase?.environmentKey)) {
     const message = "this case chooses its own environment, so it needs its own boot; run it with mc-test run";
-    return tests.map((test) => ({
+    const skipped = tests.map((test) => ({
       name: test.name,
       target: meta.target,
       loader: target.loader,
@@ -68,6 +70,8 @@ export async function runOnDevSession(
         ? { matrixCase: { id: test.matrixCase.id, config: test.matrixCase.config, coverage: test.matrixCase.coverage, environmentKey: test.matrixCase.environmentKey } }
         : {}),
     }));
+    dev.results.push(...skipped);
+    return skipped;
   }
   let reset: ResetOutcome | undefined;
   const results = await runner.runTargetCases(
@@ -92,5 +96,6 @@ export async function runOnDevSession(
     const state = `${reset.verified ? "known state" : "⚠ UNVERIFIED state"} — ${reset.action} (${(reset.ms / 1000).toFixed(1)}s): ${reset.reason}`;
     for (const result of results) result.notes = [...(result.notes ?? []), `dev session: ${state}`];
   }
+  dev.results.push(...results);
   return results;
 }

@@ -77,6 +77,8 @@ export interface InProcessLaunchOptions {
   workDir?: string;
   /** `java` to launch the client with (default `"java"`; MC 1.21 needs Java 21). */
   javaPath?: string;
+  /** Extra options for the client's JVM. */
+  jvmArgs?: string[];
   /** Skip the (large) asset download — resolution-only (tests / dry runs). */
   downloadAssets?: boolean;
   /**
@@ -184,6 +186,7 @@ export class InProcessDriver {
       client,
       display: this.display.choice,
       agentPort,
+      ...(this.opts.jvmArgs ? { extraJvmArgs: this.opts.jvmArgs } : {}),
       ...(this.opts.windowSize ? { windowSize: this.opts.windowSize } : {}),
     });
 

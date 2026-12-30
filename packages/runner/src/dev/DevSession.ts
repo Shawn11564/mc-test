@@ -5,16 +5,21 @@
  * loopback and `DevCli.ts` is the command line. Everything it asks the game goes over
  * MCTP. The server console is used only for process-level work, like `stop` itself.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { PROTOCOL_VERSION } from "@mc-test/protocol";
 import type { DriverHandle } from "../drivers/DriverRegistry.js";
 import { MctpClient } from "../drivers/MctpClient.js";
 import type { AgentConn, ProvisionHandle } from "../engine/Runner.js";
 import { Session } from "../engine/Session.js";
+import { captureScreenshot } from "../report/screenshots.js";
 import { canonical } from "../explore/BreadthFirst.js";
 import type { DevProbe, DevResetFixture } from "../model/Target.js";
 import { reliableRemove } from "../provision/workspace.js";
+import type { SwapAgent } from "./hotswap/SwapAgent.js";
+import { SwapPlanner, type SwapPlan } from "./hotswap/SwapPlan.js";
+import type { LifecycleRules } from "./hotswap/Lifecycle.js";
 import { baselineDirFor, clearPlayerData, hashJar, restoreBaseline, storedEntityChunks } from "./Baseline.js";
 
 export type Side = "server" | "client";
@@ -25,8 +30,9 @@ export interface LoadedArtifact {
   side: Side;
   kind: "sut" | "agent";
   source: string;
-  /** sha256 of the copy the running process was started with. */
+  /** sha256 of the build the running process has: the jar it was started with, or one hot-swapped since. */
   loaded: string;
+  how: "boot" | "hot swap";
 }
 
 /** What a reset did, and whether the state it leaves is known. */
@@ -40,8 +46,13 @@ export interface ResetOutcome {
 
 /** What an apply or restart did. */
 export interface RestartOutcome {
-  action: "none" | "server" | "client" | "both";
+  action: "none" | "hot-swap" | "server" | "client" | "both";
   reason: string;
+  /** Hot swap: the classes replaced, and what runs each changed method again. */
+  classes?: string[];
+  triggers?: string[];
+  /** Why the edit wasn't hot-swapped, when hot swap is on. */
+  notSwapped?: string;
   /** Jars whose build changed since they were loaded. */
   changed: string[];
   timings: Record<string, number>;
@@ -61,14 +72,17 @@ export interface TimingRecord {
 
 export interface DevStatus {
   target: string;
-  server: { running: boolean; pid?: number; host: string; port: number; boots: number; logPath?: string; instanceDir: string; lastExit?: string };
-  client?: { running: boolean; pid?: number; url?: string; logPath?: string; starts: number; inWorld: boolean };
+  server: { running: boolean; pid?: number; host: string; port: number; boots: number; logPath?: string; logMark: number; instanceDir: string; lastExit?: string };
+  client?: { running: boolean; pid?: number; url?: string; logPath?: string; logMark: number; starts: number; inWorld: boolean };
   agents: AgentConn[];
   artifacts: Array<LoadedArtifact & { stale: boolean }>;
   /** `clean`: nothing has run since a clean boot. */
   state: "clean" | "used";
   probes: number;
   testing: boolean;
+  /** When the build of the newest loaded edit began (ms): a source file changed later isn't in it. */
+  builtAt: number;
+  hotSwap: boolean;
   timings: TimingRecord[];
 }
 
@@ -85,9 +99,31 @@ export interface DevSessionOptions {
   probes: DevProbe[];
   /** What an in-place reset asks the SUT to clean; the probes then say whether it did. */
   reset?: DevResetFixture[];
+  /** Set when the target opted in: how to reach each JVM, and what is known about the project's code. */
+  hotSwap?: { server: SwapAgent; client?: SwapAgent; rules: LifecycleRules; bukkit: boolean };
   /** Where logs go before a reset replaces what they describe. */
   evidenceDir: string;
+  /** Where `dev screenshot` puts its pictures. */
+  screenshotDir?: string;
   log?: (line: string) => void;
+}
+
+/** What to read for an inspection, besides the probes. */
+export interface InspectRequest {
+  query?: { query: string; plugin?: string; args?: Record<string, unknown> };
+  block?: { x: number; y: number; z: number };
+  entities?: { center: { x: number; y: number; z: number }; radius: number };
+  /** What the rendered client shows. */
+  screen?: boolean;
+}
+
+export interface Inspection {
+  /** The declared probes now, and on the loaded build's clean boot when that is known. */
+  probes: Array<{ probe: DevProbe; now: unknown; clean?: unknown }>;
+  query?: unknown;
+  block?: unknown;
+  entities?: unknown;
+  screen?: unknown;
 }
 
 /** A command that can't run now, with the reason to show. */
@@ -132,13 +168,24 @@ export class DevSession {
   private baseline: string | undefined;
   private loadedClient: LoadedArtifact[] = [];
   private loadedServer: LoadedArtifact[] = [];
+  /** With hot swap on: the project's jars as each side has them loaded, by side and source. */
+  private readonly loadedJars = new Map<string, Buffer>();
+  private readonly planners: Record<Side, SwapPlanner>;
+  /** Classes hot-swapped into each running process. */
+  private readonly swapped: Record<Side, number> = { server: 0, client: 0 };
+  private builtAt = 0;
+  /** How long each side's log was at the last change, so `dev logs --since-change` starts there. */
+  private logMarks: Record<Side, number> = { server: 0, client: 0 };
   private lease: { pid: number } | undefined;
   private queue: Promise<unknown> = Promise.resolve();
   private stopped = false;
   private serverPidListener: ((pid: number) => void) | undefined;
   private readonly timings: TimingRecord[] = [];
 
-  constructor(private readonly opts: DevSessionOptions) {}
+  constructor(private readonly opts: DevSessionOptions) {
+    const rules = opts.hotSwap?.rules;
+    this.planners = { server: new SwapPlanner(rules), client: new SwapPlanner(rules) };
+  }
 
   private get server(): NonNullable<ProvisionHandle["server"]> {
     return this.handle.server!;
@@ -166,7 +213,8 @@ export class DevSession {
     try {
       if (!this.handle.server) throw new Error("this target's provisioner cannot restart its server");
       this.boots = 1;
-      this.loadedServer = this.server.installed.map((a) => ({ side: "server", kind: a.kind, source: a.source, loaded: hashJar(a.dest)! }));
+      this.loadedServer = this.server.installed.map((a) => ({ side: "server", kind: a.kind, source: a.source, loaded: hashJar(a.dest)!, how: "boot" }));
+      this.keepServerJars();
       this.server.control.onUnexpectedExit((code) => {
         this.lastExit = `the server exited by itself (code ${code ?? "?"})`;
         this.inWorld = false;
@@ -175,6 +223,7 @@ export class DevSession {
       const t1 = Date.now();
       await this.captureBaseline();
       if (this.opts.startClient) await this.launchClient();
+      this.builtAt = Math.max(0, ...[...this.loadedServer, ...this.loadedClient].filter((a) => a.kind === "sut" && existsSync(a.source)).map((a) => statSync(a.source).mtimeMs));
       this.record("start", { server: t1 - t0, ...(this.client ? { client: Date.now() - t1 } : {}) });
     } catch (err) {
       await this.teardown();
@@ -186,13 +235,21 @@ export class DevSession {
     const loaded = (this.opts.clientJars ?? []).map((jar): LoadedArtifact => {
       const hash = hashJar(jar.source);
       if (!hash) throw new Error(`client jar not found: ${jar.source}`);
-      return { side: "client", kind: jar.kind, source: jar.source, loaded: hash };
+      if (this.opts.hotSwap && jar.kind === "sut") this.loadedJars.set(`client:${jar.source}`, readFileSync(jar.source));
+      return { side: "client", kind: jar.kind, source: jar.source, loaded: hash, how: "boot" };
     });
+    this.opts.hotSwap?.client?.reset();
+    this.swapped.client = 0;
     this.client = await this.opts.startClient!();
     this.loadedClient = loaded;
     this.clientStarts++;
     this.clientUsed = false;
     this.inWorld = false;
+  }
+
+  private keepServerJars(): void {
+    if (!this.opts.hotSwap) return;
+    for (const a of this.server.installed) if (a.kind === "sut") this.loadedJars.set(`server:${a.source}`, readFileSync(a.dest));
   }
 
   /** Told the server's pid after every boot, so a crashed session's server can still be found. */
@@ -209,7 +266,7 @@ export class DevSession {
     return this.withSession(agent.url, body, agent.token);
   }
 
-  private async withSession<T>(url: string, body: (session: Session) => Promise<T>, token?: string): Promise<T> {
+  private async withSession<T>(url: string, body: (session: Session) => Promise<T>, token?: string, capabilities = ["worldTruth", "pluginState", "fixtures"]): Promise<T> {
     const client = new MctpClient();
     const session = new Session(client);
     try {
@@ -217,7 +274,7 @@ export class DevSession {
       await session.create({
         protocolVersion: PROTOCOL_VERSION,
         requiredCapabilities: [],
-        optionalCapabilities: ["worldTruth", "pluginState", "fixtures"],
+        optionalCapabilities: capabilities,
         ...(token ? { auth: { token } } : {}),
       });
       return await body(session);
@@ -341,10 +398,7 @@ export class DevSession {
     // Before 1.17 entities are saved inside the terrain files, where leftovers can't be told apart.
     if (!entitiesSavedApart(this.opts.mc)) return `Minecraft ${this.opts.mc} doesn't save entities apart from terrain, so leftovers can't be ruled out`;
     if (this.baseline === undefined) return "the clean boot's probes are not known";
-    if (this.client && this.inWorld) {
-      await this.withSession(this.client.url, (session) => session.call("world.leave", {}));
-      this.inWorld = false;
-    }
+    await this.leave();
     if (!(await this.untilPlayers((n) => n === 0, 10_000))) return "a player is still online";
     // Before the entities go: putting blocks back can drop items.
     await this.runResetFixtures();
@@ -390,8 +444,9 @@ export class DevSession {
       cpSync(a.source, a.dest.replace(this.server.instanceDir, base));
       const loaded = hashJar(a.dest);
       if (!loaded) throw new Error(`could not install ${a.source}`);
-      return { side: "server", kind: a.kind, source: a.source, loaded };
+      return { side: "server", kind: a.kind, source: a.source, loaded, how: "boot" };
     });
+    this.keepServerJars();
   }
 
   /** Boot again from the clean copy; with `install`, on the jars that are on disk now. */
@@ -402,10 +457,12 @@ export class DevSession {
     let logFrom = 0;
     const t = await this.server.control.restart(() => {
       restoreBaseline(this.server.instanceDir);
-      if (install) {
-        this.installServerJars();
-        this.baseline = undefined;
-      }
+      if (install) this.installServerJars();
+      // The clean copy has the swapped builds too, and this is the first boot on them.
+      else this.loadedServer = this.loadedServer.map((a) => ({ ...a, how: "boot" }));
+      if (install || this.swapped.server) this.baseline = undefined;
+      this.swapped.server = 0;
+      this.opts.hotSwap?.server.reset();
       logFrom = this.logSize();
     });
     this.boots++;
@@ -416,9 +473,13 @@ export class DevSession {
     return { parts: { stop: t.stopMs, restore: t.betweenMs, boot: t.bootMs }, bootErrors, cleanStop: t.cleanStop, ...(drift ? { drift } : {}) };
   }
 
-  private logSize(): number {
-    const path = this.handle.logPath;
+  private logSize(path = this.handle.logPath): number {
     return path && existsSync(path) ? statSync(path).size : 0;
+  }
+
+  /** What is logged from here on belongs to the change being made. */
+  private markLogs(): void {
+    this.logMarks = { server: this.logSize(), client: this.client ? this.logSize(this.client.logPath?.() ?? "") : 0 };
   }
 
   private bootErrorsSince(offset: number): string[] {
@@ -434,7 +495,9 @@ export class DevSession {
       const ms = Date.now() - t0;
       if (action !== "none") this.record(`reset:${action}`, { total: ms });
       const kept = this.clientUsed ? "; the client kept running, so its mods keep what they remember" : "";
-      return { action, verified, reason: reason + kept, ms };
+      const swaps = this.swapped.server + this.swapped.client;
+      const old = swaps ? `; ${swaps} class(es) were hot-swapped, so objects and static values the old code made are still there` : "";
+      return { action, verified, reason: reason + kept + old, ms };
     };
     if (this.server.control.running) {
       if (this.clean) return done("none", true, "nothing has run since a clean boot");
@@ -514,6 +577,12 @@ export class DevSession {
     await this.launchClient();
   }
 
+  private async leave(): Promise<void> {
+    if (!this.client || !this.inWorld) return;
+    await this.withSession(this.client.url, (session) => session.call("world.leave", {}));
+    this.inWorld = false;
+  }
+
   /** Put the rendered client back in the world. True once the server counts it. */
   private async rejoin(): Promise<boolean> {
     if (!this.client || !this.server.control.running) return false;
@@ -534,14 +603,132 @@ export class DevSession {
     });
   }
 
+  /** Look at the live state, without changing it. */
+  inspect(request: InspectRequest): Promise<Inspection> {
+    return this.exclusive(async () => {
+      this.refuseWhileTesting();
+      if (!this.server.control.running) throw new DevRefusal(`the server is down${this.lastExit ? ` (${this.lastExit})` : ""}`);
+      const now = this.opts.probes.length ? (JSON.parse(await this.readProbes()) as unknown[]) : [];
+      const clean = this.baseline === undefined ? undefined : (JSON.parse(this.baseline) as unknown[]);
+      const found: Inspection = { probes: this.opts.probes.map((probe, i) => ({ probe, now: now[i], ...(clean ? { clean: clean[i] } : {}) })) };
+      if (request.query || request.block || request.entities) {
+        const { query, block, entities } = request;
+        const read = await this.withAgent(async (session) => ({
+          ...(query ? { query: (await session.call<{ value?: unknown }>("truth.assertPluginState", { ...query })).value ?? null } : {}),
+          ...(block ? { block: (await session.call<{ block: unknown }>("truth.getWorldBlock", { ...block })).block } : {}),
+          ...(entities ? { entities: (await session.call<{ entities: unknown }>("truth.getEntities", { ...entities })).entities } : {}),
+        }));
+        if (!read) throw new DevRefusal("this target has no server agent to read through");
+        Object.assign(found, read);
+      }
+      if (request.screen) found.screen = await this.onClient((session) => session.call("screen.get", { includeTree: true }));
+      return found;
+    });
+  }
+
+  private onClient<T>(body: (session: Session) => Promise<T>): Promise<T> {
+    if (!this.client) throw new DevRefusal("this target has no rendered client");
+    if (!this.clientRunning) throw new DevRefusal("the rendered client is down (mc-test dev restart --side client)");
+    return this.withSession(this.client.url, body, undefined, ["clientScreens", "screenshot"]);
+  }
+
+  /** A picture of the rendered client. Resolves its path. */
+  screenshot(): Promise<string> {
+    return this.exclusive(async () => {
+      this.refuseWhileTesting();
+      const dir = this.opts.screenshotDir ?? join(this.opts.evidenceDir, "..", "screenshots");
+      const slot = new Date().toISOString().replace(/[:.]/g, "-");
+      const shot = await this.onClient((session) => captureScreenshot(session, { artifactsDir: dir, slot }));
+      if (!shot) throw new Error("the client's agent returned no picture");
+      for (const old of readdirSync(dir).sort().slice(0, -KEEP_EVIDENCE)) reliableRemove(join(dir, old));
+      return shot.path;
+    });
+  }
+
   private staleOn(side: Side): string[] {
     return (side === "server" ? this.loadedServer : this.loadedClient)
       .filter((a) => hashJar(a.source) !== a.loaded)
       .map((a) => a.source);
   }
 
-  /** Load what was built: restart the side(s) whose jars changed, and nothing when none did. */
-  apply(built: Record<string, number> = {}): Promise<RestartOutcome> {
+  /**
+   * Put the new builds into the running processes. Resolves with why that can't be done or can't
+   * be trusted; whatever was replaced by then goes with the restart of every changed side.
+   */
+  private async swapInPlace(changed: string[], built: Record<string, number>): Promise<RestartOutcome | string> {
+    const hot = this.opts.hotSwap!;
+    const t0 = Date.now();
+    // Read once: what is compared, loaded and recorded is one and the same build.
+    const next = new Map(changed.map((source) => [source, readFileSync(source)]));
+    const hashOf = (source: string): string => createHash("sha256").update(next.get(source)!).digest("hex");
+    const jobs: Array<{ side: Side; agent: SwapAgent; plan: SwapPlan; artifacts: LoadedArtifact[] }> = [];
+    for (const [side, agent, loaded] of [["server", hot.server, this.loadedServer], ["client", hot.client, this.loadedClient]] as const) {
+      const artifacts = loaded.filter((a) => next.has(a.source) && hashOf(a.source) !== a.loaded);
+      if (!artifacts.length) continue;
+      if (artifacts.some((a) => a.kind === "agent")) return "mc-test's own agent changed";
+      if (!agent) return `the ${side} runs without the hot-swap agent`;
+      const jarOf = (a: LoadedArtifact): Buffer => this.loadedJars.get(`${side}:${a.source}`)!;
+      const decision = this.planners[side].decide(
+        artifacts.map((a) => ({ name: basename(a.source), before: jarOf(a), after: next.get(a.source)! })),
+        loaded.filter((a) => a.kind === "sut" && !artifacts.includes(a)).map(jarOf),
+        side === "server" && hot.bukkit,
+      );
+      if ("restart" in decision) return decision.restart;
+      jobs.push({ side, agent, plan: decision.plan, artifacts });
+    }
+    const planned = Date.now();
+    this.markLogs();
+    for (const step of ["check", "swap"] as const) {
+      for (const { side, agent, plan } of jobs) {
+        try {
+          await agent[step](plan);
+        } catch (err) {
+          return `on the ${side}, ${errorText(err)}`;
+        }
+      }
+    }
+    for (const { side, plan, artifacts } of jobs) {
+      this.swapped[side] += plan.classes.length;
+      for (const a of artifacts) {
+        const jar = next.get(a.source)!;
+        a.loaded = hashOf(a.source);
+        a.how = "hot swap";
+        this.loadedJars.set(`${side}:${a.source}`, jar);
+        // The running server has its own copy open, so only the one its next clean boot starts from is replaced.
+        if (side === "server") {
+          const { instanceDir, installed } = this.server;
+          writeFileSync(installed.find((i) => i.source === a.source)!.dest.replace(instanceDir, baselineDirFor(instanceDir)), jar);
+        }
+      }
+    }
+    const timings: Record<string, number> = { ...built, compare: planned - t0, swap: Date.now() - planned };
+    let rejoined: boolean | undefined;
+    if (this.client && this.inWorld && jobs.some((job) => job.plan.rejoin)) {
+      const t = Date.now();
+      await this.leave();
+      rejoined = (await this.untilPlayers((n) => n === 0, 10_000)) && (await this.rejoin());
+      timings["rejoin"] = Date.now() - t;
+    }
+    this.record("hot-swap", timings);
+    const classes = [...new Set(jobs.flatMap((job) => job.plan.classes.map((c) => c.name)))];
+    const triggers = [...new Set(jobs.flatMap((job) => job.plan.triggers))];
+    return {
+      action: "hot-swap",
+      reason: `${classes.length} class(es) replaced on the ${jobs.map((job) => job.side).join(" and the ")}; ${triggers.length ? triggers.join("; ") : "no method's code changed"}`,
+      changed,
+      classes,
+      triggers,
+      timings,
+      bootErrors: [],
+      ...(rejoined !== undefined ? { rejoined } : {}),
+    };
+  }
+
+  /**
+   * Load what was built: hot-swap it where the target allows that and the edit does, else restart the
+   * side(s) whose jars changed. Nothing happens when none did. `restart` rules out a hot swap.
+   */
+  apply(built: Record<string, number> = {}, opts: { restart?: boolean; builtAt?: number } = {}): Promise<RestartOutcome> {
     return this.exclusive(async () => {
       this.refuseWhileTesting();
       const server = this.staleOn("server");
@@ -550,7 +737,16 @@ export class DevSession {
       const clientDown = this.opts.startClient !== undefined && !this.clientRunning;
       const missing = [...server, ...client].filter((source) => hashJar(source) === undefined);
       if (missing.length) throw new DevRefusal(`not built: ${missing.join(", ")}; the session still runs the previous build`);
-      return this.restartSides(server.length > 0 || serverDown, client.length > 0 || clientDown, [...new Set([...server, ...client])], built, "apply");
+      this.builtAt = opts.builtAt ?? Date.now();
+      const changed = [...new Set([...server, ...client])];
+      let notSwapped: string | undefined;
+      if (this.opts.hotSwap && changed.length && !serverDown && !clientDown) {
+        const swap = opts.restart ? "a restart was asked for" : await this.swapInPlace(changed, built);
+        if (typeof swap !== "string") return swap;
+        notSwapped = swap;
+      }
+      const outcome = await this.restartSides(server.length > 0 || serverDown, client.length > 0 || clientDown, changed, built, "apply");
+      return { ...outcome, ...(notSwapped ? { notSwapped } : {}) };
     });
   }
 
@@ -567,6 +763,7 @@ export class DevSession {
     if (!server && !client) {
       return { action: "none", reason: "every loaded jar is the one on disk", changed, timings, bootErrors: [] };
     }
+    this.markLogs();
     let bootErrors: string[] = [];
     let cleanStop: boolean | undefined;
     if (server) {
@@ -578,6 +775,7 @@ export class DevSession {
     if (client) {
       const t = Date.now();
       await this.restartClient();
+      this.logMarks.client = 0; // a new process has a new log
       timings["client"] = Date.now() - t;
     }
     let rejoined: boolean | undefined;
@@ -612,6 +810,7 @@ export class DevSession {
         port: this.handle.port,
         boots: this.boots,
         ...(this.handle.logPath ? { logPath: this.handle.logPath } : {}),
+        logMark: this.logMarks.server,
         instanceDir,
         ...(this.lastExit ? { lastExit: this.lastExit } : {}),
       },
@@ -622,6 +821,7 @@ export class DevSession {
               ...(clientPid !== undefined ? { pid: clientPid } : {}),
               ...(this.client ? { url: this.client.url } : {}),
               ...(this.client?.logPath?.() ? { logPath: this.client.logPath()! } : {}),
+              logMark: this.logMarks.client,
               starts: this.clientStarts,
               inWorld: this.inWorld,
             },
@@ -632,6 +832,8 @@ export class DevSession {
       state: this.clean ? "clean" : "used",
       probes: this.opts.probes.length,
       testing: this.testing,
+      builtAt: this.builtAt,
+      hotSwap: this.opts.hotSwap !== undefined,
       timings: this.timings,
     };
   }
