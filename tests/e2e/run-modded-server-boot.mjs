@@ -71,8 +71,10 @@ if (!existsSync(CLI)) {
 }
 
 const results = [];
-const built = LOADERS.filter((l) => existsSync(l.jar));
-for (const { id, jar } of LOADERS.filter((l) => !existsSync(l.jar))) {
+// The builds name their jars after the Minecraft version; the CLI resolves either name.
+const isBuilt = ({ jar, target }) => existsSync(jar) || existsSync(jar.replace(/\.jar$/, `-${{ "fabric-server-1.21": "1.21.1", "neoforge-server-1.21": "1.21.1", "forge-server-1.20.1": "1.20.1" }[target]}.jar`));
+const built = LOADERS.filter(isBuilt);
+for (const { id, jar } of LOADERS.filter((l) => !isBuilt(l))) {
   console.log(`○ SKIP  ${id} modded server — ${jar} not built (acceptance-only; build with the ${id} toolchain)`);
 }
 
