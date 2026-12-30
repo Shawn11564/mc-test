@@ -288,6 +288,16 @@ describe("applying a build", () => {
     expect(starts()).toBe(2);
   });
 
+  it("restarts a used client on a clean reset, and says so when it kept running", async () => {
+    const { session, starts } = await withClient();
+    // The fake server's player doesn't leave when the client is told to.
+    expect((await check(session, "players 0")).reason).not.toContain("client");
+    expect((await check(session)).reason).toContain("the client kept running");
+    expect(starts()).toBe(1);
+    expect(await session.reset(true)).toMatchObject({ action: "clean-restart", verified: true });
+    expect(starts()).toBe(2);
+  });
+
   it("leaves the old build running when the jar is missing", async () => {
     const session = await open();
     const { pid } = session.status().server;

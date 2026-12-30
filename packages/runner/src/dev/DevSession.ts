@@ -123,6 +123,8 @@ export class DevSession {
   private client: DriverHandle | undefined;
   private clientStarts = 0;
   private inWorld = false;
+  /** A check has run on this client process, so its mods may remember something. */
+  private clientUsed = false;
   private boots = 0;
   private lastExit: string | undefined;
   private clean = false;
@@ -189,6 +191,7 @@ export class DevSession {
     this.client = await this.opts.startClient!();
     this.loadedClient = loaded;
     this.clientStarts++;
+    this.clientUsed = false;
     this.inWorld = false;
   }
 
@@ -430,7 +433,8 @@ export class DevSession {
     const done = (action: ResetOutcome["action"], verified: boolean, reason: string): ResetOutcome => {
       const ms = Date.now() - t0;
       if (action !== "none") this.record(`reset:${action}`, { total: ms });
-      return { action, verified, reason, ms };
+      const kept = this.clientUsed ? "; the client kept running, so its mods keep what they remember" : "";
+      return { action, verified, reason: reason + kept, ms };
     };
     if (this.server.control.running) {
       if (this.clean) return done("none", true, "nothing has run since a clean boot");
@@ -446,6 +450,8 @@ export class DevSession {
       why = problem;
     }
     const { bootErrors, drift } = await this.bootClean(false);
+    // Nothing can look into a client mod's memory. Asked for a clean state, only a new process will do.
+    if (mode === "clean" && this.clientUsed) await this.restartClient();
     const problems = [...bootErrors, ...(drift ? [drift] : [])];
     return done("clean-restart", problems.length === 0, [why, ...problems].join("; "));
   }
@@ -480,7 +486,10 @@ export class DevSession {
       const outcome = await this.toKnownState(mode);
       this.clean = false;
       // The check's own join puts a rendered client in the world, and it stays there afterwards.
-      if (this.client) this.inWorld = true;
+      if (this.client) {
+        this.inWorld = true;
+        this.clientUsed = true;
+      }
       return outcome;
     });
   }
