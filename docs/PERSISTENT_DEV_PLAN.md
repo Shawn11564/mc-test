@@ -116,7 +116,8 @@ except the third row (5 timed runs each way, by hand). No check failed in the me
 - **A plugin edit gains nothing.** The server still restarts: 0.9 s to stop, 7.0 s to boot. The build is 0.9 s, the join
   and checks 0.8 s.
 - **Repeats gain only with an in-place reset**, which needs a state provider in the plugin. OreRegenerator-V2 has none, so
-  each of its checks costs a clean restart.
+  each of its checks costs a clean restart. *Since then:* a test-only companion plugin there reads and cleans its state
+  (`dev.reset`), and the same repeat takes 1.5 s against 9.1 s fresh (medians of 5). Plugin edits are unchanged.
 - **A client-mod edit saves the server boot.** What remains is mostly the client: 7.5 s to relaunch and 4.2 s to rejoin
   (one round; the five-round run didn't record this split).
 

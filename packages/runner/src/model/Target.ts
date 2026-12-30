@@ -232,12 +232,20 @@ export interface DevProbe {
   block?: { x: number; y: number; z: number; world?: string };
 }
 
+/** One `fixture.set` an in-place reset makes. Its undo must do nothing: the reset's session closes right after. */
+export interface DevResetFixture {
+  fixture: string;
+  args?: Record<string, unknown>;
+}
+
 /** A target's `dev:` settings. */
 export interface DevConfig {
   /** Shell command that builds the SUT, run in the working directory by `mc-test dev apply`. */
   build?: string;
   /** What must read as it did on a clean boot before a reset counts without a restart. None → every reset restarts. */
   probes?: DevProbe[];
+  /** Named fixtures that put the SUT's own state back, run before the probes are compared. */
+  reset?: DevResetFixture[];
   /** Stop the session after this many minutes without a command. Default 30. */
   idleMinutes?: number;
 }

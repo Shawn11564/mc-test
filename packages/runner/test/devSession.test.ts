@@ -12,6 +12,7 @@ import { deflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { baselineDirFor, saveBaseline, storedEntityChunks } from "../src/dev/Baseline.js";
 import { callSession, clearDeadSession, processAlive, serveSession, type SessionFile } from "../src/dev/Control.js";
+import { shellCommand } from "../src/dev/DevCli.js";
 import { DevRefusal, DevSession, type DevSessionOptions } from "../src/dev/DevSession.js";
 import { runOnDevSession, type DevRun } from "../src/dev/DevRun.js";
 import { defaultRegistry, type DriverHandle } from "../src/drivers/DriverRegistry.js";
@@ -206,6 +207,22 @@ describe("resetting a dev session", () => {
     ]);
   });
 
+  it("cleans plugin state with the target's reset fixtures, and restarts when one fails or isn't enough", async () => {
+    const cleans = await open({ reset: [{ fixture: "regions.clean" }] });
+    await check(cleans, "region Stale");
+    expect(await check(cleans)).toMatchObject({ action: "in-place", verified: true });
+    expect(cleans.status().server.boots).toBe(1);
+
+    const unknown = await open({ reset: [{ fixture: "regions.nope" }] });
+    await check(unknown);
+    expect(await check(unknown)).toMatchObject({ action: "clean-restart", verified: true, reason: expect.stringContaining("regions.nope") });
+
+    // A fixture is an attempt; only the probes decide.
+    const idle = await open({ reset: [{ fixture: "regions.clean" }], probes: [{ query: "regions.count" }, { query: "always.new" }] });
+    await check(idle, "region Stale");
+    expect(await check(idle)).toMatchObject({ action: "clean-restart", reason: expect.stringContaining("probes read") });
+  });
+
   it("always restarts when the target declares no probes", async () => {
     const session = await open({ probes: [] });
     await check(session);
@@ -222,6 +239,12 @@ describe("resetting a dev session", () => {
 });
 
 describe("applying a build", () => {
+  it("runs a ./gradlew build on Windows too", () => {
+    expect(shellCommand("./gradlew shadowJar && ./gradlew -p x jar", "win32")).toBe(".\\gradlew shadowJar && .\\gradlew -p x jar");
+    expect(shellCommand("node ./build.mjs", "win32")).toBe("node ./build.mjs");
+    expect(shellCommand("./gradlew shadowJar", "linux")).toBe("./gradlew shadowJar");
+  });
+
   /** A client that is a real MCTP endpoint; `world.join` puts one player on the fake server. */
   async function withClient(): Promise<{ session: DevSession; starts: () => number }> {
     const agent = new MockAgent();

@@ -154,6 +154,7 @@ async function serve(args: Args, host: DevHost): Promise<number> {
       username: target.clientName ?? "Tester",
       levelName: resolveWorld(loadMatrix(matrix), target)?.levelName ?? "world",
       probes: target.dev?.probes ?? [],
+      reset: target.dev?.reset ?? [],
       evidenceDir: join(sessionDir(name), "evidence"),
       log,
     });
@@ -213,6 +214,11 @@ function printRestart(outcome: RestartOutcome): number {
   return outcome.bootErrors.length || outcome.rejoined === false ? 1 : 0;
 }
 
+/** `./gradlew …` is how a build is written everywhere, but Windows' cmd only runs `.\gradlew …`. */
+export function shellCommand(command: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? command.replace(/(^|&&\s*)\.\//g, "$1.\\") : command;
+}
+
 async function apply(args: Args): Promise<number> {
   const state = findSession(args);
   const command = args.flags["no-build"] === "true" ? undefined : flag(args, "build") ?? targetOf(state.matrix, state.target).dev?.build;
@@ -220,7 +226,7 @@ async function apply(args: Args): Promise<number> {
   if (command) {
     console.log(`Building: ${command}`);
     const t = Date.now();
-    const result = spawnSync(command, { shell: true, stdio: "inherit" });
+    const result = spawnSync(shellCommand(command), { shell: true, stdio: "inherit" });
     built["build"] = Date.now() - t;
     if (result.status !== 0) {
       console.error(`The build failed after ${seconds(built["build"])}. Nothing was restarted: the session still runs the previous build, and this edit is NOT verified.`);

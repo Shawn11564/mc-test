@@ -16,6 +16,8 @@ targets:
       build: ./gradlew shadowJar          # what `dev apply` runs
       probes:                             # what a clean boot looks like
         - { query: regions.count, plugin: OpenRegions }
+      reset:                              # optional: how to get back to it
+        - { fixture: regions.clean }
 ```
 
 ```bash
@@ -54,6 +56,18 @@ With several sessions in one folder, pass `--session <name>`.
   - `UNVERIFIED`: `--reset none`, or a clean restart that still didn't read like the first boot.
 - Cases with a matrix dimension bound to the environment skip with `NEEDS_OWN_BOOT`; use `mc-test run` for them.
 - The logs of a server about to be restarted are kept in `.mc-test/dev/<session>/evidence/` (the last 10).
+
+## Making resets fast
+
+Probes only prove a clean state. If your checks leave plugin state behind and nothing cleans it, every one of them costs a
+clean restart. `dev.reset` names fixtures of the plugin's own `McTestFixtureProvider` that clean it; they run once the
+players have left, and the probes then decide. A fixture that fails also means a restart.
+
+- The session that ran a fixture closes right after, which undoes it. So its `undo` must do nothing, and the built-in
+  fixtures (`time`, `gamerule`, …) have no lasting effect here.
+- Cancel the plugin's pending timers too. A probe can't see one that will change the world during the next check.
+- The provider needn't ship in your plugin: a small test-only plugin that depends on both yours and `mc-test-agent` can
+  register it.
 
 ## What an in-place reset can't see
 

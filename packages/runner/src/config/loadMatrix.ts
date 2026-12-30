@@ -115,10 +115,14 @@ function checkTarget(t: unknown, path: string, warnings: string[]): void {
   }
   checkWorld(t["world"], `${path}.world`, warnings);
   checkKeys(t["coverage"], ["includes", "excludes"], `${path}.coverage`, warnings);
-  checkKeys(t["dev"], ["build", "probes", "idleMinutes"], `${path}.dev`, warnings);
+  checkKeys(t["dev"], ["build", "probes", "reset", "idleMinutes"], `${path}.dev`, warnings);
   const probes = isPlainObject(t["dev"]) ? t["dev"]["probes"] : undefined;
   for (const [i, p] of (Array.isArray(probes) ? probes : []).entries()) {
     checkKeys(p, ["query", "plugin", "args", "block"], `${path}.dev.probes[${i}]`, warnings);
+  }
+  const reset = isPlainObject(t["dev"]) ? t["dev"]["reset"] : undefined;
+  for (const [i, f] of (Array.isArray(reset) ? reset : []).entries()) {
+    checkKeys(f, ["fixture", "args"], `${path}.dev.reset[${i}]`, warnings);
   }
 }
 

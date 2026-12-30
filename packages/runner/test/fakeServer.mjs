@@ -24,22 +24,33 @@ let entities = [];
 let end = [];
 if (jar.includes("crystals")) setTimeout(() => (end = Array(10).fill("minecraft:end_crystal")), 300);
 let players = 0;
+let reads = 0;
 
 /** The `type=` and `type=!` parts of a selector. */
 const selected = (line) => (entity) =>
   [...line.matchAll(/type=(!?)(\w+)/g)].every(([, not, type]) => (entity === `minecraft:${type}`) !== (not === "!"));
 
 const answers = {
+  // Like a real agent, it undoes a fixture when the session closes; this one's undo does nothing.
+  "fixture.set": ({ fixture }) => {
+    if (fixture !== "regions.clean") return undefined;
+    regions.length = 1;
+    writeFileSync(DATA, JSON.stringify(regions));
+    return { ok: true, fixture, applied: true, handle: "fx1" };
+  },
   "session.create": () => ({ ok: true, sessionId: "s1", grantedCapabilities: ["worldTruth", "pluginState"] }),
   "session.close": () => ({ ok: true }),
-  "truth.assertPluginState": () => ({ ok: true, value: regions.length }),
+  // `always.new` never reads the same twice: state no fixture can clean.
+  "truth.assertPluginState": ({ query }) => ({ ok: true, value: query === "always.new" ? ++reads : regions.length }),
   "truth.getWorldBlock": () => ({ ok: true, block: { type: "minecraft:stone" } }),
 };
 const wss = new WebSocketServer({ host: "127.0.0.1", port, handleProtocols: () => "mctp.v1" });
 wss.on("connection", (ws) =>
   ws.on("message", (raw) => {
-    const { id, method } = JSON.parse(raw.toString());
-    ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: answers[method]?.() ?? {} }));
+    const { id, method, params } = JSON.parse(raw.toString());
+    const result = answers[method]?.(params ?? {});
+    const failed = method === "fixture.set" && !result;
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id, ...(failed ? { error: { code: -32005, message: `Unknown fixture: ${params.fixture}` } } : { result: result ?? {} }) }));
   }),
 );
 wss.on("listening", () => {

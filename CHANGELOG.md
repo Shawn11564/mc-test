@@ -10,6 +10,11 @@ All notable changes to this project are recorded here. The format is based on
 
 ## [Unreleased]
 
+### 2026-12-29 — reset fixtures for dev sessions
+- **`dev.reset`** (target key): fixtures an in-place reset runs before it compares the probes, so checks that leave plugin
+  state behind no longer cost a server restart each. See "Making resets fast" in `docs/DEV_SESSIONS.md`.
+- **Fixed**: `dev apply` could not run a `./gradlew …` build on Windows, the form the docs show.
+
 ### 2026-12-29 — persistent dev sessions (`docs/PERSISTENT_DEV_PLAN.md` phases 1–3)
 - **`mc-test dev`** (`start|test|apply|restart|reset|reconnect|status|logs|stop`): keeps one server, and a rendered
   client, running between checks. `apply` builds and restarts only the side whose jar changed. Every independent check

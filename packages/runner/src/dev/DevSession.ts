@@ -13,7 +13,7 @@ import { MctpClient } from "../drivers/MctpClient.js";
 import type { AgentConn, ProvisionHandle } from "../engine/Runner.js";
 import { Session } from "../engine/Session.js";
 import { canonical } from "../explore/BreadthFirst.js";
-import type { DevProbe } from "../model/Target.js";
+import type { DevProbe, DevResetFixture } from "../model/Target.js";
 import { reliableRemove } from "../provision/workspace.js";
 import { baselineDirFor, clearPlayerData, hashJar, restoreBaseline, storedEntityChunks } from "./Baseline.js";
 
@@ -83,6 +83,8 @@ export interface DevSessionOptions {
   username: string;
   levelName: string;
   probes: DevProbe[];
+  /** What an in-place reset asks the SUT to clean; the probes then say whether it did. */
+  reset?: DevResetFixture[];
   /** Where logs go before a reset replaces what they describe. */
   evidenceDir: string;
   log?: (line: string) => void;
@@ -212,7 +214,7 @@ export class DevSession {
       await session.create({
         protocolVersion: PROTOCOL_VERSION,
         requiredCapabilities: [],
-        optionalCapabilities: ["worldTruth", "pluginState"],
+        optionalCapabilities: ["worldTruth", "pluginState", "fixtures"],
         ...(token ? { auth: { token } } : {}),
       });
       return await body(session);
@@ -243,6 +245,20 @@ export class DevSession {
     });
     if (state === undefined) throw new Error("no server agent to read them through");
     return state;
+  }
+
+  private async runResetFixtures(): Promise<void> {
+    const fixtures = this.opts.reset ?? [];
+    if (!fixtures.length) return;
+    const ran = await this.withAgent(async (session) => {
+      for (const { fixture, args } of fixtures) {
+        await session.call("fixture.set", { fixture, ...(args ? { args } : {}) }).catch((err: unknown) => {
+          throw new Error(`the reset fixture ${fixture} failed: ${errorText(err)}`);
+        });
+      }
+      return true;
+    });
+    if (!ran) throw new Error("no server agent to run the reset fixtures");
   }
 
   /** How many loaded entities match, in every world. MCTP can only read them around a point. */
@@ -327,6 +343,8 @@ export class DevSession {
       this.inWorld = false;
     }
     if (!(await this.untilPlayers((n) => n === 0, 10_000))) return "a player is still online";
+    // Before the entities go: putting blocks back can drop items.
+    await this.runResetFixtures();
     // More than once: a dying mob or container drops what it held.
     let entities = await this.countEntities(LOOSE);
     for (let i = 0; i < 4 && entities > 0; i++) {
