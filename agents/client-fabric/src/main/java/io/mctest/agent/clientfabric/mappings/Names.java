@@ -291,32 +291,53 @@ public final class Names implements ClientBridge {
     // --- ClientBridge: world / chat ---
 
     @Override
-    public void joinServer(String host, int port, String username) {
+    public void joinServer(String host, int port, String username) throws io.mctest.agent.core.McTestException {
+        // Wait for the client's initial resource reload to finish and its first screen to come up. A
+        // join during the reload races the title screen, which then covers the world.
+        waitFor(120000L, () -> client.getOverlay() == null && client.currentScreen != null || client.world != null);
         ServerInfo info = new ServerInfo(username, host + ":" + port, ServerInfo.ServerType.OTHER);
         ServerAddress address = new ServerAddress(host, port);
         runOnClient(() -> ConnectScreen.connect(
                 new TitleScreen(), client, address, info, false, null));
-        // world.join must mean "joined AND ready". ConnectScreen.connect only INITIATES the connection;
-        // client.player stays null for several render ticks afterwards. Without this wait, a command or
-        // chat issued immediately after join (e.g. /or) runs while client.player is null and is SILENTLY
-        // DROPPED by runCommand/sendChat — the screen never opens and waitForScreen times out. Poll OFF
-        // the render thread (joinServer runs on the MCTP handler thread, not the render thread) so the
-        // render thread stays free to spawn the player; bounded so a failed connect still returns.
-        long deadline = System.currentTimeMillis() + 30000L;
-        while (client.player == null && System.currentTimeMillis() < deadline) {
+        // world.join must mean "joined AND ready". ConnectScreen.connect only INITIATES the connection.
+        // Until client.player exists, a command is silently dropped; and until the terrain screen has
+        // closed itself, it takes any screen opened meanwhile (e.g. by /or) down with it.
+        if (!waitFor(30000L, () -> client.player != null && client.world != null
+                && client.currentScreen == null && client.getOverlay() == null)) {
+            throw io.mctest.agent.core.McTestException.worldNotReady("Client did not finish joining and loading the world");
+        }
+    }
+
+    /**
+     * Polls a condition on the render thread from the calling (MCTP handler) thread, so the render
+     * thread stays free to make it true. False when it never became true in time.
+     */
+    private boolean waitFor(long timeoutMs, java.util.function.Supplier<Boolean> condition) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (!callOnClient(condition)) {
+            if (System.currentTimeMillis() >= deadline) {
+                return false;
+            }
             try {
                 Thread.sleep(50);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                break;
+                return false;
             }
         }
+        return true;
     }
 
     @Override
     public void leaveServer() {
-        // Tear down the client's connection to the integrated/dedicated server (returns to the menu).
-        runOnClient(client::disconnect);
+        // Close the connection, then return to the menu, as the Disconnect button does. Without the first
+        // call the client forgets the world but stays connected, and the server keeps its player.
+        runOnClient(() -> {
+            if (client.world != null) {
+                client.world.disconnect();
+            }
+            client.disconnect();
+        });
     }
 
     @Override
