@@ -1,12 +1,12 @@
 # Persistent Minecraft development sessions
 
-**Reviewed plan · December 29, 2026 · nothing built yet**
+**Reviewed plan · December 29, 2026 · phases 1–3 built on `feat/dev-sessions`: see [DEV_SESSIONS.md](DEV_SESSIONS.md)**
 
 ## Decisions (December 29, 2026)
 
 | Question | Decision |
 |---|---|
-| Where sessions run | On the Mac, as a new long-lived service. The session manager lives in mc-test; Command Center's homeserver tools start, stop and report on it. |
+| Where sessions run | On the Mac. Decided as "a new service" because the review wrongly said nothing started through `remote_run` could outlive its run (see the hosting gap). It can, so the session's own detached process is enough and Command Center is unchanged. Dedicated homeserver tools stay an option. |
 | Pilot | Paper first: `examples/regions` for the regression checks, then OreRegenerator-V2 (`paper-1.21.1`) as the real project. |
 | Uncommitted work on `main` | Run the gate, commit it in logical commits without pushing, then build this plan on its own branch. |
 | Scope | Phases 1–3, then stop with timings. The owner decides from those whether phases 4 and 5 are built. |
@@ -27,7 +27,7 @@ The first milestone should save time even if every code change still requires a 
 
 Gaps found in review (from reading the code, not from a run):
 
-- **Hosting.** The Mac's `remote_run` ends the command's process group when the run ends, caps a run at 90 minutes and allows one run per project. It cannot hold a session. The dungeons dev server solves this with a systemd unit.
+- **Hosting (corrected).** The Mac's `remote_run` ends the command's process group when the run ends. The review concluded that it cannot hold a session. That was wrong: a process started detached, in its own session, was tested on the VM and outlives the run. It does not survive a reboot of the VM.
 - **Attaching on Paper.** `--agent` skips every `.mctest` test (`ATTACHED`), and bench macros exist only on Fabric and NeoForge. `Runner.runTargetCases` already runs several cases on one boot with an injected provision step, so the limit is in the CLI.
 - **Process ownership.** Provisioning installs and boots in one call and returns only `stop()`: no pid, no restart. The server's pipes also belong to the runner process, so a long-lived process must own them.
 - **Reset.** Bukkit's `fixture.reset` rejects `snapshot`, and the undo ledger belongs to the MCTP session, so it does not survive a restart.
@@ -73,10 +73,10 @@ Track process IDs, loaded artifact hashes, readiness, connection state and logs 
 - `packages/runner/src/provision/{serverCommon,PaperProvisioner,provisionServer}.ts`: split install from boot; expose pid, exit and restart on the same directory and ports. One-shot runs keep their behavior.
 - `packages/runner/src/dev/` (new): the session manager that owns the processes, its loopback control endpoint with a token, the state file, idle expiry and timings.
 - `packages/runner/src/cli.ts`: `mc-test dev start|status|test|logs|stop`. `dev test` runs `.mctest` files on the live server through `runTargetCases`. Tests that need their own boot still skip with a reason.
-- Command Center: `src-tauri/resources/homeserver/{hsctl,agentrun-vm.py}` run the manager as a systemd unit; `mcp/homeserver/{lib/verbs.js,tools/remote.js}` expose it.
+- Command Center: no change needed (see the corrected hosting gap).
 - Docs: `ENVIRONMENTS.md`, and `PROTOCOL.md` first if any wire name is needed.
 
-**Checks** — `packages/runner/test/devSession.test.ts` (mock agent: lifecycle, expiry, a crashed server) and `tests/e2e/run-dev-session.mjs` (real Paper: same pid for both checks, ports free after stop), run on the Mac. In Command Center, a test that a session outlives the call that started it.
+**Checks** — `packages/runner/test/devSession.test.ts` (mock agent: lifecycle, expiry, a crashed server) and `tests/e2e/run-dev-session.mjs` (real Paper: same pid for both checks, ports free after stop), run on the Mac.
 
 ### 2. Restart only the affected side
 
@@ -101,6 +101,24 @@ Use named fixtures, test players and targeted assertions. Reset inventory, effec
 ### Stop here and measure
 
 Run the same OreRegenerator-V2 edit at least five times each way: a fresh boot and a server-only restart. Report median edit-to-result time with the split between build, transfer, boot, join, setup and checks, plus any disagreement with a clean run. The owner then decides on phases 4 and 5.
+
+**Measured December 29, 2026**, on the Mac's build VM. Medians of 5 rounds with `tests/e2e/measure-dev-session.mjs`,
+except the third row (5 timed runs each way, by hand). No check failed in the measured runs.
+
+| Case | Fresh run | Dev session |
+|---|---|---|
+| OreRegenerator-V2, plugin edit, headless | 10.0 s | 10.0 s |
+| OreRegenerator-V2, same check again, no edit | 9.1 s | 8.9 s |
+| Regions plugin, same check again, headless | 8.3 s | 1.05 s |
+| Regions Fabric mod, client edit, rendered | 28.2 s | 15.3 s |
+| Regions Fabric mod, same check again, rendered | 26.4 s | 1.6 s |
+
+- **A plugin edit gains nothing.** The server still restarts: 0.9 s to stop, 7.0 s to boot. The build is 0.9 s, the join
+  and checks 0.8 s.
+- **Repeats gain only with an in-place reset**, which needs a state provider in the plugin. OreRegenerator-V2 has none, so
+  each of its checks costs a clean restart.
+- **A client-mod edit saves the server boot.** What remains is mostly the client: 7.5 s to relaunch and 4.2 s to rejoin
+  (one round; the five-round run didn't record this split).
 
 ### 4. Add opt-in JVM HotSwap
 
