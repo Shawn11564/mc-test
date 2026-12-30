@@ -47,6 +47,48 @@ reclaim it on demand:
 `mcTestClean` is a thin front door over `mc-test clean` (it honors the matrix's `workDir`/
 `cacheDir`). See `docs/ENVIRONMENTS.md` §2.9–2.11 for the workspace + shared-runtime-cache model.
 
+## Code coverage in IntelliJ
+
+Give a target `coverage: { includes: ["your.package.*"] }` in `mc-test.yml` and `mcTest` measures which lines each
+test case ran (JaCoCo on the server JVM; results.json carries the lines per case). Then:
+
+```bash
+./gradlew mcTestCoverageIde               # build/mc-test-report/coverage/intellij.exec
+./gradlew mcTestCoverageIde --target fabric-1.21.1   # when the run had several coverage targets
+```
+
+and in IntelliJ: **Run › Show Coverage Data… › + ›** that file. The task builds the module's classes first and
+re-keys the run's coverage onto them (`mc-test coverage export --ide`), because IntelliJ only shows coverage for the
+exact bytes that ran — a Fabric mod's remapped jar never matches its `build/classes` as recorded. See
+`docs/ENVIRONMENTS.md` (`coverage`).
+
+## Feature maps (`features.yml`)
+
+A project's `mc-test/features.yml` lists its features and their expectations (`docs/AUTHORING.md`, *Features*).
+Two tasks front the CLI's features commands:
+
+```bash
+./gradlew mcTestValidateFeatures                          # mc-test validate-features mc-test/features.yml
+./gradlew mcTestValidateFeatures --guide docs/GUIDE.md    # also guide boxes ↔ expectations, both ways (repeatable)
+./gradlew mcTestValidateFeatures --features path/to/features.yml
+
+./gradlew mcTestFeatures                                  # mc-test run --features: the APPROVED expectations, in order
+./gradlew mcTestFeatures --section "2.1 Taking a ticket"  # one section
+./gradlew mcTestFeatures --expectation tickets.take.told  # one feature / expectation
+./gradlew mcTestFeatures --target neoforge-1.21.1         # target(s), repeatable; default mcTest.targets, else all
+./gradlew mcTestFeatures --agent ws://127.0.0.1:25580/mctp   # a bench server that's already up (nothing boots)
+```
+
+Both also take their options as properties (`features`, `guides`; `features`, `targets`, `section`,
+`expectation`, `agent`), e.g. `tasks.mcTestValidateFeatures { features.set(file("mc-test/features.yml")) }`.
+`--guide` paths are relative to the features project root (the folder holding `mc-test/`), as on the CLI.
+
+`mcTestFeatures` builds the jar and passes it with `--plugin`, like `mcTest`, along with `mcTest.matrix` and
+`reportDir`; with `--agent` nothing boots, no jar is passed, `mcTest.targets` is not applied (an explicit
+`--target` only names the bench), and the handshake token comes from `MCTEST_AGENT_TOKEN`. Both tasks fail the build when the CLI exits non-zero: a features file with errors fails
+`mcTestValidateFeatures` and is refused by `mcTestFeatures` before anything boots. `--at-bench` is not offered: it
+asks a person in the terminal, which a Gradle task doesn't have, so run `mc-test run --features --at-bench` directly.
+
 ## Continuous integration (build tests + host report on GitHub)
 
 Scaffold a GitHub Actions workflow that builds your jar, runs your `.mctest.yml` tests across

@@ -68,6 +68,47 @@ public class McTestPlugin implements Plugin<Project> {
             task.getProjectDir().set(project.getLayout().getProjectDirectory());
         });
 
+        // Code coverage in the IDE (spec/50 §4.3): the last run's coverage re-keyed onto this module's classes, as an
+        // .exec IntelliJ's Run › Show Coverage Data shows. Builds the classes first so they are the IDE's current ones.
+        project.getTasks().register("mcTestCoverageIde", McTestCoverageIdeTask.class, task -> {
+            task.setGroup(LifecycleBasePlugin.VERIFICATION_GROUP);
+            task.setDescription("Write the last mc-test run's coverage as an .exec IntelliJ shows (Run › Show Coverage Data).");
+            task.getNodeExecutable().set(ext.getNodeExecutable());
+            task.getRunnerCli().set(ext.getRunnerCli());
+            task.getProjectDir().set(project.getLayout().getProjectDirectory());
+            task.getReportDir().set(ext.getReportDir());
+            task.getClassesDir().convention(project.getLayout().getBuildDirectory().dir("classes/java/main"));
+            task.getOutputExec().convention(project.getLayout().getBuildDirectory().file("mc-test-report/coverage/intellij.exec"));
+        });
+        project.getPlugins().withType(JavaPlugin.class, jp ->
+                project.getTasks().named("mcTestCoverageIde").configure(t -> t.dependsOn(JavaPlugin.CLASSES_TASK_NAME)));
+
+        // Feature maps (spec/50 §4.1–4.2): check a project's features file, and run its approved expectations.
+        // Thin front doors over `mc-test validate-features` and `mc-test run --features`; --at-bench is CLI-only
+        // (it asks a person in the terminal, which a Gradle task doesn't have).
+        project.getTasks().register("mcTestValidateFeatures", McTestValidateFeaturesTask.class, task -> {
+            task.setGroup(LifecycleBasePlugin.VERIFICATION_GROUP);
+            task.setDescription("Check the features file (mc-test validate-features). [--features <file>] [--guide <md>]");
+            task.getNodeExecutable().set(ext.getNodeExecutable());
+            task.getRunnerCli().set(ext.getRunnerCli());
+            task.getProjectDir().set(project.getLayout().getProjectDirectory());
+        });
+        project.getTasks().register("mcTestFeatures", McTestFeaturesTask.class, task -> {
+            task.setGroup(LifecycleBasePlugin.VERIFICATION_GROUP);
+            task.setDescription("Run the features file's approved expectations (mc-test run --features). "
+                    + "[--section <s>] [--expectation <id>] [--target <id>] [--agent <url>]");
+            TaskProvider<Jar> jarTask = project.getTasks().named(ext.getSutJarTask().getOrElse("jar"), Jar.class);
+            task.dependsOn(jarTask);
+            task.getSutJar().set(jarTask.flatMap(Jar::getArchiveFile));
+            task.getMatrix().set(ext.getMatrix());
+            task.getReportDir().set(ext.getReportDir());
+            // The configured targets pick what boots; with --agent nothing does, and --target only names the bench.
+            task.getTargets().convention(task.getAgent().map(a -> List.<String>of()).orElse(ext.getTargets()));
+            task.getNodeExecutable().set(ext.getNodeExecutable());
+            task.getRunnerCli().set(ext.getRunnerCli());
+            task.getProjectDir().set(project.getLayout().getProjectDirectory());
+        });
+
         project.afterEvaluate(p -> {
             // Per-target convenience tasks: mcTest<Target>.
             for (String target : ext.getTargets().getOrElse(List.of())) {
