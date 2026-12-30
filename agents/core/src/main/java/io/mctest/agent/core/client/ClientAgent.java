@@ -31,6 +31,8 @@ public final class ClientAgent {
     public static Dispatch buildDispatch(ClientBridge bridge, EventBus events, String agentName,
             String agentKind, String mcVersion, String loader, String loaderVersion) {
         Capabilities caps = ClientCapabilities.build(bridge.hasFramebuffer());
+        if (bridge.supportsPlayerDiscovery()) caps.advertise("playerDiscovery");
+        if (bridge.supportsWorldInteraction()) caps.advertise("worldInteraction");
 
         Dispatch dispatch = new Dispatch()
                 .setAgentInfo(agentName, "0.1.0", agentKind, "java")

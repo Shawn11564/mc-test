@@ -95,6 +95,9 @@ public final class PluginStateProbe {
                         + e.getMessage());
             }
         }
+        if (query.startsWith("mapfactions.")) {
+            return new MapFactionsState(names).query(query, args);
+        }
         // No SUT provider registered. Parse to surface the head in the error for diagnostics; a vanilla
         // NeoForge server has no Bukkit-style config/perms fallback, so the query is unknown.
         StateQuery q = StateQuery.parse(query);

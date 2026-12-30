@@ -28,6 +28,19 @@ import net.neoforged.fml.loading.FMLLoader;
 import net.neoforged.neoforge.client.event.ClientChatReceivedEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import org.lwjgl.glfw.GLFW;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonArray;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.client.KeyMapping;
+import java.util.Map;
 
 /**
  * The NeoForge (Mojmap / official Mojang mappings) {@link ClientBridge}: the ONLY file in this module
@@ -63,6 +76,8 @@ public final class Names implements ClientBridge {
 
     /** Recent client chat lines (plain text), oldest→newest, captured for {@code world.waitForChat}. */
     private final Deque<String> chatLog = new ArrayDeque<>();
+    private final Deque<JsonObject> sequencedChat = new ArrayDeque<>();
+    private long chatSequence;
     private static final int CHAT_LOG_LIMIT = 256;
 
     public Names() {
@@ -96,6 +111,10 @@ public final class Names implements ClientBridge {
 
     @Override
     public ScreenSnapshot snapshot() {
+        return callOnClient(this::snapshotOnClient);
+    }
+
+    private ScreenSnapshot snapshotOnClient() {
         Screen screen = client.screen;
         ScreenSnapshot snap = new ScreenSnapshot();
         if (screen == null) {
@@ -103,6 +122,20 @@ public final class Names implements ClientBridge {
             return snap;
         }
         snap.kind = "clientScreen";
+        if (screen instanceof AbstractContainerScreen<?> container) {
+            snap.kind = "containerGui";
+            for (var slot : container.getMenu().slots) {
+                if (client.player != null && slot.container == client.player.getInventory()) continue;
+                var stack = slot.getItem();
+                if (stack.isEmpty() || !slot.isActive()) continue;
+                var element = new ElementModel.Element("slot-" + slot.index, "slot", stack.getHoverName().getString());
+                element.slot = slot.index;
+                element.itemType = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+                var lore = stack.get(DataComponents.LORE);
+                if (lore != null) for (var line : lore.lines()) element.lore.add(line.getString());
+                snap.elements.add(element);
+            }
+        }
         snap.screenId = screen.getClass().getName();
         Component title = screen.getTitle();
         if (title != null) {
@@ -155,6 +188,20 @@ public final class Names implements ClientBridge {
 
     @Override
     public boolean clickElement(String elementId, String button, String clickType) {
+        if (elementId.startsWith("slot-")) {
+            return callOnClient(() -> {
+                Screen before = client.screen;
+                if (!(before instanceof AbstractContainerScreen<?> container) || client.player == null || client.gameMode == null) {
+                    throw new IllegalStateException("Container is no longer open");
+                }
+                int index = Integer.parseInt(elementId.substring(5));
+                var slot = container.getMenu().getSlot(index);
+                if (!slot.isActive() || slot.container == client.player.getInventory()) throw new IllegalStateException("Slot unavailable");
+                client.gameMode.handleInventoryMouseClick(container.getMenu().containerId, index,
+                        glfwMouseButton(button), "shift".equalsIgnoreCase(clickType) ? ClickType.QUICK_MOVE : ClickType.PICKUP, client.player);
+                return client.screen != before;
+            });
+        }
         Screen before = client.screen;
         AbstractWidget widget = findWidget(before, elementId);
         if (widget == null) {
@@ -255,7 +302,7 @@ public final class Names implements ClientBridge {
             if (client.screen == null) {
                 return false;
             }
-            client.setScreen(null);
+            client.screen.onClose();
             return client.screen == null;
         });
     }
@@ -296,7 +343,10 @@ public final class Names implements ClientBridge {
     // --- ClientBridge: world / chat ---
 
     @Override
-    public void joinServer(String host, int port, String username) {
+    public void joinServer(String host, int port, String username) throws io.mctest.agent.core.McTestException {
+        if (username != null && !username.equals(client.getUser().getName())) {
+            throw io.mctest.agent.core.McTestException.invalidParams("Launch identity differs from requested player: " + username);
+        }
         // Wait for the client's INITIAL resource reload (which compiles the core shaders) to FINISH and
         // the title screen to come up before connecting. Connecting mid-reload makes the world start
         // rendering while `ShaderInstance`s are still null → a render-thread NPE in LevelRenderer (the
@@ -325,13 +375,17 @@ public final class Names implements ClientBridge {
         // handler thread) so the render thread stays free to spawn the player; bounded so a failed
         // connect still returns.
         long deadline = System.currentTimeMillis() + 30000L;
-        while (client.player == null && System.currentTimeMillis() < deadline) {
+        while (!callOnClient(() -> client.player != null && client.level != null && client.screen == null && client.getOverlay() == null)
+                && System.currentTimeMillis() < deadline) {
             try {
                 Thread.sleep(50);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
             }
+        }
+        if (!callOnClient(() -> client.player != null && client.level != null && client.screen == null && client.getOverlay() == null)) {
+            throw io.mctest.agent.core.McTestException.worldNotReady("Client did not finish joining and loading the world");
         }
     }
 
@@ -372,6 +426,162 @@ public final class Names implements ClientBridge {
         }
     }
 
+    @Override
+    public boolean supportsPlayerDiscovery() { return true; }
+
+    @Override
+    public boolean supportsWorldInteraction() { return true; }
+
+    private Map<String, KeyMapping> controls() {
+        var o = client.options;
+        return Map.of("forward", o.keyUp, "back", o.keyDown, "left", o.keyLeft, "right", o.keyRight,
+                "jump", o.keyJump, "sneak", o.keyShift, "sprint", o.keySprint);
+    }
+
+    @Override
+    public JsonObject worldAction(String method, JsonObject params) throws io.mctest.agent.core.McTestException {
+        if (client.player == null || client.gameMode == null || client.level == null) throw io.mctest.agent.core.McTestException.worldNotReady("Player not connected");
+        if (method.equals("world.move")) {
+            JsonObject states = params.has("controls") ? params.getAsJsonObject("controls") : new JsonObject();
+            for (String name : states.keySet()) if (!controls().containsKey(name)) throw io.mctest.agent.core.McTestException.invalidParams("Unknown movement control: " + name);
+            runOnClient(() -> {
+                if (params.has("stop") && params.get("stop").getAsBoolean()) controls().values().forEach(k -> k.setDown(false));
+                else for (var entry : states.entrySet()) controls().get(entry.getKey()).setDown(entry.getValue().getAsBoolean());
+            });
+            if (params.has("durationMs")) {
+                long duration = params.get("durationMs").getAsLong();
+                try { Thread.sleep(Math.min(30000, Math.max(0, duration))); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                finally { runOnClient(() -> states.keySet().forEach(name -> controls().get(name).setDown(false))); }
+            }
+            return callOnClient(() -> {
+                JsonObject result = new JsonObject(); result.addProperty("ok", true);
+                result.add("position", playerView().get("position"));
+                JsonArray held = new JsonArray(); controls().forEach((name, key) -> { if (key.isDown()) held.add(name); });
+                result.add("held", held); return result;
+            });
+        }
+        if (method.equals("world.setHeldItem")) {
+            boolean found = callOnClient(() -> {
+                var inventory = client.player.getInventory();
+                int slot = params.has("slot") ? params.get("slot").getAsInt() : -1;
+                if (params.has("item")) {
+                    for (int i = 0; i < 36; i++) if (BuiltInRegistries.ITEM.getKey(inventory.getItem(i).getItem()).toString().equals(params.get("item").getAsString()) && !inventory.getItem(i).isEmpty()) { slot = i; break; }
+                }
+                if (slot < 0 || slot > 35) return false;
+                boolean off = params.has("hand") && params.get("hand").getAsString().equals("off");
+                if (off) client.gameMode.handleInventoryMouseClick(client.player.inventoryMenu.containerId, slot < 9 ? slot + 36 : slot, 40, ClickType.SWAP, client.player);
+                else if (slot >= 9) client.gameMode.handleInventoryMouseClick(client.player.inventoryMenu.containerId, slot, inventory.selected, ClickType.SWAP, client.player);
+                else inventory.selected = slot;
+                // This sends the normal carried-slot packet, including before a following command.
+                client.getConnection().send(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(inventory.selected));
+                return true;
+            });
+            if (!found) throw io.mctest.agent.core.McTestException.elementNotFound(params);
+            return callOnClient(() -> {
+                JsonObject result = new JsonObject(); result.addProperty("ok", true);
+                JsonObject held = new JsonObject(); var stack = params.has("hand") && params.get("hand").getAsString().equals("off") ? client.player.getOffhandItem() : client.player.getMainHandItem();
+                held.addProperty("type", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString()); held.addProperty("count", stack.getCount());
+                result.add("held", held); return result;
+            });
+        }
+        if (method.equals("world.look")) return callOnClient(() -> {
+            if (params.has("at")) {
+                var point = params.getAsJsonObject("at");
+                double dx = point.get("x").getAsDouble() - client.player.getX(), dz = point.get("z").getAsDouble() - client.player.getZ();
+                double dy = point.get("y").getAsDouble() - client.player.getEyeY();
+                client.player.setYRot((float) (Math.toDegrees(Math.atan2(dz, dx)) - 90));
+                client.player.setXRot((float) -Math.toDegrees(Math.atan2(dy, Math.hypot(dx, dz))));
+            } else {
+                if (params.has("yaw")) client.player.setYRot(params.get("yaw").getAsFloat());
+                if (params.has("pitch")) client.player.setXRot(Math.max(-90, Math.min(90, params.get("pitch").getAsFloat())));
+            }
+            JsonObject result = new JsonObject(); result.addProperty("ok", true);
+            result.addProperty("yaw", client.player.getYRot()); result.addProperty("pitch", client.player.getXRot()); return result;
+        });
+        var p = params.getAsJsonObject("pos");
+        BlockPos pos = new BlockPos(p.get("x").getAsInt(), p.get("y").getAsInt(), p.get("z").getAsInt());
+        Direction face = Direction.valueOf(params.has("face") ? params.get("face").getAsString().toUpperCase(java.util.Locale.ROOT) : "UP");
+        if (callOnClient(() -> client.player.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos))) > 36) throw io.mctest.agent.core.McTestException.invalidParams("Block outside player reach");
+        if (method.equals("world.useBlock")) return callOnClient(() -> {
+            InteractionHand hand = params.has("hand") && params.get("hand").getAsString().equals("off") ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+            boolean previous = client.player.isShiftKeyDown();
+            try {
+                boolean sneak = params.has("sneak") && params.get("sneak").getAsBoolean();
+                client.player.setShiftKeyDown(sneak);
+                client.getConnection().send(new net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket(client.player, sneak ? net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action.PRESS_SHIFT_KEY : net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action.RELEASE_SHIFT_KEY));
+                var hit = Vec3.atCenterOf(pos).add(Vec3.atLowerCornerOf(face.getNormal()).scale(0.5));
+                if (params.has("cursor")) {
+                    var cursor = params.getAsJsonObject("cursor");
+                    hit = new Vec3(pos.getX() + cursor.get("x").getAsDouble(), pos.getY() + cursor.get("y").getAsDouble(), pos.getZ() + cursor.get("z").getAsDouble());
+                }
+                var outcome = client.gameMode.useItemOn(client.player, hand, new BlockHitResult(hit, face, pos, false));
+                if (!outcome.consumesAction()) client.gameMode.useItem(client.player, hand);
+                client.player.swing(hand);
+            } finally {
+                client.player.setShiftKeyDown(previous);
+                client.getConnection().send(new net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket(client.player, previous ? net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action.PRESS_SHIFT_KEY : net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket.Action.RELEASE_SHIFT_KEY));
+            }
+            JsonObject result = new JsonObject(); result.addProperty("ok", true); return result;
+        });
+        if (method.equals("world.attackBlock")) {
+            runOnClient(() -> client.gameMode.startDestroyBlock(pos, face));
+            if (params.has("breakBlock") && params.get("breakBlock").getAsBoolean()) {
+                long deadline = System.currentTimeMillis() + 10000;
+                while (System.currentTimeMillis() < deadline && !callOnClient(() -> client.level.getBlockState(pos).isAir())) {
+                    runOnClient(() -> client.gameMode.continueDestroyBlock(pos, face));
+                    try { Thread.sleep(50); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+                }
+            }
+            return callOnClient(() -> {
+                client.gameMode.stopDestroyBlock(); JsonObject result = new JsonObject(); result.addProperty("ok", true);
+                result.addProperty("broken", client.level.getBlockState(pos).isAir()); return result;
+            });
+        }
+        throw io.mctest.agent.core.McTestException.invalidParams("Unknown world action: " + method);
+    }
+
+    @Override
+    public JsonObject playerView() {
+        return callOnClient(() -> {
+            if (client.player == null) throw new IllegalStateException("Player not connected");
+            JsonObject result = new JsonObject();
+            result.addProperty("ok", true);
+            JsonObject position = new JsonObject();
+            position.addProperty("x", client.player.getX());
+            position.addProperty("y", client.player.getY());
+            position.addProperty("z", client.player.getZ());
+            result.add("position", position);
+            JsonArray inventory = new JsonArray();
+            var items = client.player.getInventory();
+            for (int i = 0; i < items.getContainerSize(); i++) {
+                var stack = items.getItem(i);
+                if (stack.isEmpty()) continue;
+                JsonObject item = new JsonObject();
+                item.addProperty("type", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+                item.addProperty("count", stack.getCount());
+                inventory.add(item);
+            }
+            result.add("inventory", inventory);
+            JsonArray chat = new JsonArray();
+            synchronized (chatLog) { for (var line : sequencedChat) chat.add(line.deepCopy()); }
+            result.add("chat", chat);
+            return result;
+        });
+    }
+
+    @Override
+    public CompletableFuture<List<String>> suggestCommands(String prefix) {
+        // Initiate on the render thread; await server completion on the RPC thread in core.
+        return callOnClient(() -> {
+            var connection = client.getConnection();
+            if (connection == null || client.player == null) throw new IllegalStateException("Player not connected");
+            var dispatcher = connection.getCommands();
+            return dispatcher.getCompletionSuggestions(dispatcher.parse(prefix, connection.getSuggestionsProvider()))
+                    .thenApply(suggestions -> suggestions.getList().stream().map(s -> s.apply(prefix)).toList());
+        });
+    }
+
     /**
      * Records a plain client chat line (oldest→newest, ring-buffered) from the constructor's
      * {@code ClientChatReceivedEvent} tap, so {@code world.waitForChat} can poll {@link #recentChat()}.
@@ -382,6 +592,11 @@ public final class Names implements ClientBridge {
         }
         synchronized (chatLog) {
             chatLog.addLast(plain);
+            JsonObject line = new JsonObject();
+            line.addProperty("seq", ++chatSequence);
+            line.addProperty("text", plain);
+            sequencedChat.addLast(line);
+            while (sequencedChat.size() > CHAT_LOG_LIMIT) sequencedChat.removeFirst();
             while (chatLog.size() > CHAT_LOG_LIMIT) {
                 chatLog.removeFirst();
             }

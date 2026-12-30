@@ -70,4 +70,21 @@ class GuideCheckTest {
         assertTrue(p.get(1).contains("placeholder <name>"));
         assertTrue(p.get(2).contains("'x' isn't a parameter"));
     }
+
+    @Test
+    void checksAListOfCallsOnePerLineWithTheSameBinder() {
+        GuideCheck.Report report = GuideCheck.checkCalls("calls.txt", String.join("\n",
+                "expedition.take Bob",
+                "",
+                "/m expedition.take Bob n=2",
+                "expedition.tak Bob",
+                "expedition.take",
+                "expedition.take Bob x=1"), LIB);
+        List<String> p = report.problems().stream().map(Problem::toString).toList();
+        assertEquals(5, report.calls());
+        assertEquals(3, p.size(), p.toString());
+        assertTrue(p.get(0).startsWith("calls.txt:4: error: no macro named expedition.tak"), p.get(0));
+        assertTrue(p.get(1).startsWith("calls.txt:5: error:"), p.get(1));
+        assertTrue(p.get(2).startsWith("calls.txt:6: error:") && p.get(2).contains("'x' isn't a parameter"), p.get(2));
+    }
 }

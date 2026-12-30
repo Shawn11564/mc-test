@@ -12,6 +12,20 @@ import java.util.List;
  * in the runner; the bridge exposes primitives only.
  */
 public interface ClientBridge {
+    default boolean supportsPlayerDiscovery() { return false; }
+    default boolean supportsWorldInteraction() { return false; }
+    default com.google.gson.JsonObject worldAction(String method, com.google.gson.JsonObject params) throws io.mctest.agent.core.McTestException {
+        throw io.mctest.agent.core.McTestException.worldNotReady("worldInteraction unavailable");
+    }
+
+    default com.google.gson.JsonObject playerView() {
+        throw new UnsupportedOperationException("playerDiscovery unavailable");
+    }
+
+    default java.util.concurrent.CompletableFuture<List<String>> suggestCommands(String prefix) {
+        return java.util.concurrent.CompletableFuture.failedFuture(
+                new UnsupportedOperationException("playerDiscovery unavailable"));
+    }
 
     /** Walk the live client Screen into a loader-neutral snapshot. {@code kind="none"} snapshot when no screen open. */
     ScreenSnapshot snapshot();
@@ -67,7 +81,7 @@ public interface ClientBridge {
 
     // world / chat (client-side)
 
-    void joinServer(String host, int port, String username);
+    void joinServer(String host, int port, String username) throws io.mctest.agent.core.McTestException;
 
     void leaveServer();
 

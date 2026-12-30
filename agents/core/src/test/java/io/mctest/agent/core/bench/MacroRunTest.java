@@ -225,6 +225,11 @@ class MacroRunTest {
         final List<String> events = new ArrayList<>();
 
         @Override
+        public void started(String macro, String title, String where) {
+            events.add("started " + macro + " (" + title + ") @" + where);
+        }
+
+        @Override
         public void stepStarted(int seq, int depth, String kind, String text, String where) {
             events.add("start " + seq + " d" + depth + " " + kind + " " + text + " @" + where);
         }
@@ -267,6 +272,7 @@ class MacroRunTest {
         run.tick(22);
         assertTrue(run.finished());
         assertEquals(List.of(
+                "started m (m who=Bob) @t.macro:1",
                 "start 1 d0 command /give Bob x @t.macro:2",
                 "end 1 ok",
                 "start 2 d0 command -/bad @t.macro:3",
@@ -289,6 +295,7 @@ class MacroRunTest {
         MacroRun run = start("macro m\n/bad\n/never\nend", "m", "").observe(rec);
         run.tick(0);
         assertEquals(List.of(
+                "started m (m) @t.macro:1",
                 "start 1 d0 command /bad @t.macro:2",
                 "end 1 failed (the command failed)",
                 "ended stopped"), rec.events);
@@ -302,9 +309,58 @@ class MacroRunTest {
         told.record("Bob", "not yet");
         run.tick(20);
         assertEquals(List.of(
+                "started m (m) @t.macro:1",
                 "start 1 d0 waitfor waitfor Bob told \"ready\" @t.macro:2",
                 "end 1 failed (timed out) [Bob \"ready\" timeout hint=fail told=[not yet]]",
                 "ended stopped"), rec.events);
         assertEquals(List.of(), host.ran);
+    }
+
+    /**
+     * Found by Explore on MapFactions (2026-10-17): run as an actor, every line the engine shows that actor (the
+     * step echo, its ✔/✘) reached the actor's told log in the same call, as the shims' told listener records an
+     * actor's messages. A negated check read its own ✔ (a false red), and a later check could read an earlier
+     * one's (a false green). None of the engine's lines may ever be evidence.
+     */
+    @Test
+    void theEnginesOwnLinesAreNeverEvidenceWhenAnActorRunsTheMacro() throws Exception {
+        MacroRun.Host actor = new MacroRun.Host() {
+            @Override
+            public String runCommand(String command) {
+                host.ran.add(command);
+                if (command.startsWith("/tellraw")) {
+                    told.record("Alice", "Allies: ");
+                }
+                return null;
+            }
+
+            @Override
+            public void show(MacroRun.Level level, String text) {
+                host.shown.add(level + " " + text);
+                told.record("Alice", text); // what an actor is shown, it is told
+            }
+        };
+        MacroLibrary lib = MacroLibrary.of(Map.of("t.macro", String.join("\n",
+                "macro m",
+                "/tellraw {me} {\"text\":\"Allies: \"}",
+                "expect {me} told \"Allies:\"",
+                "expect {me} not told \"Allies: South\" within 1s",
+                "expect {me} told \"Allies: South\" within 1s",
+                "end")));
+        Map<String, String> builtIns = new HashMap<>(Map.of("me", "Alice"));
+        Macro m = lib.get("m");
+        Recorder rec = new Recorder();
+        MacroRun run = new MacroRun(lib, m, Args.bind(m, List.of(), builtIns), builtIns, actor, told).observe(rec);
+        for (int t = 0; t < 120 && !run.finished(); t++) {
+            run.tick(t);
+        }
+        assertTrue(run.finished());
+        List<String> checks = rec.events.stream().filter(e -> e.contains(" told=")).toList();
+        assertEquals(List.of(
+                "end 2 observed [Alice \"Allies:\" match hint=pass told=[Allies: ]]",
+                "end 3 observed [Alice not \"Allies: South\" timeout hint=pass told=[Allies: ]]",
+                "end 4 observed [Alice \"Allies: South\" timeout hint=fail told=[Allies: ]]"), checks);
+        // The person still saw every line.
+        assertTrue(host.shown.stream().anyMatch(l -> l.startsWith("PASS Alice wasn't told \"Allies: South\"")), host.shown.toString());
     }
 }

@@ -199,6 +199,8 @@ public final class FixtureManager {
         switch (fixture) {
             case "gamerule":
                 return applyGamerule(handle, args);
+            case "playerPosition":
+                return applyPlayerPosition(handle, args);
             case "time":
                 return applyTime(handle, args);
             case "weather":
@@ -212,6 +214,25 @@ public final class FixtureManager {
             default:
                 throw McTestException.fixtureFailed("Unknown fixture: " + fixture);
         }
+    }
+
+    private Applied applyPlayerPosition(String handle, Map<String, Object> args) throws McTestException {
+        Player player = Bukkit.getPlayerExact(str(args.get("player")) == null ? "" : str(args.get("player")));
+        if (player == null || !(args.get("x") instanceof Number) || !(args.get("y") instanceof Number)
+                || !(args.get("z") instanceof Number)) {
+            throw McTestException.invalidParams("playerPosition requires online { player, x, y, z, world? }");
+        }
+        World world = args.get("world") == null ? player.getWorld() : resolveWorld(str(args.get("world")));
+        if (world == null) throw McTestException.fixtureFailed("playerPosition world is not loaded");
+        org.bukkit.Location previous = player.getLocation().clone();
+        org.bukkit.Location next = new org.bukkit.Location(world, ((Number) args.get("x")).doubleValue(),
+                ((Number) args.get("y")).doubleValue(), ((Number) args.get("z")).doubleValue());
+        if (!Double.isFinite(next.getX()) || !Double.isFinite(next.getY()) || !Double.isFinite(next.getZ())) {
+            throw McTestException.invalidParams("playerPosition coordinates must be finite");
+        }
+        if (!player.teleport(next)) throw McTestException.fixtureFailed("playerPosition teleport was refused");
+        player.setVelocity(new org.bukkit.util.Vector());
+        return new Applied(handle, () -> { if (player.isOnline()) player.teleport(previous); }, null);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

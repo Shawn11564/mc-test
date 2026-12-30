@@ -155,6 +155,16 @@ public final class Names {
     };
 
     private volatile MinecraftServer server;
+    /** Opaque handle for optional read-only adapters; mapped types stay in this file. */
+    public Object stateServer() { return server; }
+
+    public Object statePlayer(String name) { return server.getPlayerList().getPlayerByName(name); }
+
+    public String statePlayerName(java.util.UUID id) {
+        var online = server.getPlayerList().getPlayer(id);
+        if (online != null) return online.getGameProfile().getName();
+        return server.getProfileCache().get(id).map(p -> p.getName()).orElse(id.toString());
+    }
     /** Actors whose messages aren't echoed to operators ({@code /actor <name> echo off}). */
     private final Set<String> muted = ConcurrentHashMap.newKeySet();
     /** The messages echoed this tick (by identity), so one broadcast to several actors is shown once. */

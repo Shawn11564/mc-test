@@ -79,7 +79,7 @@ public final class McTestServerMod implements DedicatedServerModInitializer {
                 .advertise("fakePlayers", fakePlayersDetail)
                 .advertise("chat")
                 .advertise("testIdTags")
-                .advertise("benchMacros"); // bench.runMacro (spike): a macro run the runner judges
+                .advertise("benchMacros"); // bench.runMacro/stopMacro/continueMacro (PROTOCOL.md §7.5): runs the runner judges
 
         // Primitive handlers — each gated by its capability key (PROTOCOL.md §6.1). All game access
         // routes through the Names facade on the server thread.
@@ -114,7 +114,9 @@ public final class McTestServerMod implements DedicatedServerModInitializer {
                 .register("player.act", "fakePlayers", fakePlayers::act)
                 .register("player.list", "fakePlayers", fakePlayers::list)
                 .register("player.menu", "fakePlayers", fakePlayers::menu)
-                .register("bench.runMacro", "benchMacros", macros::runMacro);
+                .register("bench.runMacro", "benchMacros", macros::runMacro)
+                .register("bench.stopMacro", "benchMacros", macros::stopMacro)
+                .register("bench.continueMacro", "benchMacros", macros::continueMacro);
 
         // The in-game /actor front door (spec/42 §4): same primitives, op-gated, dev sidecar only.
         // /actor <name> view|control and /actor back: see as, or play as, an actor, then return.

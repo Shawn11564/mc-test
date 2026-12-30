@@ -30,11 +30,16 @@ public final class MacroRun {
     }
 
     /**
-     * Structured progress for a controller that judges the run itself (the runner, over MCTP {@code bench.runMacro}):
-     * every step is started and ended exactly once, in order, and a {@code waitfor}/{@code expect} ends with its
-     * {@link Check}, the evidence window, so the judge needs nothing from this class's own ✔/✘. Optional.
+     * Structured progress for a controller that judges the run itself (the runner, over MCTP; PROTOCOL.md §7.5): the
+     * run is started once, every step is started and ended exactly once, in order, a {@code waitfor}/{@code expect}
+     * ends with its {@link Check}, the evidence window, and the run ends once. The judge needs nothing from this
+     * class's own ✔/✘. Optional.
      */
     public interface Observer {
+        /** The run began: the macro's name, its title with the bound values, and its header's {@code file:line}. */
+        default void started(String macro, String title, String where) {
+        }
+
         /** {@code kind}: command, wait, waitfor, expect, run, say, pause. {@code where}: {@code file:line}. */
         void stepStarted(int seq, int depth, String kind, String text, String where);
 
@@ -93,16 +98,21 @@ public final class MacroRun {
         this.frames.push(new Frame(macro, new LinkedHashMap<>(vars), new int[1]));
         this.mark = told.seq();
         this.title = describe(macro, vars);
-        host.show(Level.START, title);
+        show(Level.START, title);
     }
 
     public String title() {
         return title;
     }
 
-    /** Reports every step to {@code observer} from now on; set it before the first {@link #tick}. */
+    /**
+     * Reports the run to {@code observer}: that it started (at once), then every step and its end. Set it before
+     * the first {@link #tick}.
+     */
     public MacroRun observe(Observer observer) {
         this.observer = observer;
+        Macro macro = frames.peekLast().macro();
+        observer.started(macro.name(), title, macro.file() + ":" + macro.line());
         return this;
     }
 
@@ -179,7 +189,7 @@ public final class MacroRun {
             Macro.Step step = steps.get(frame.pc()[0]++);
             if (step instanceof Macro.Command c) {
                 String command = Args.substitute(c.text(), frame.vars());
-                host.show(Level.STEP, command);
+                show(Level.STEP, command);
                 startStep(frame, step, "command", (c.ignoreFailure() ? "-" : c.sameTick() ? "+" : "") + command);
                 mark = told.seq();
                 String error = host.runCommand(command);
@@ -196,7 +206,7 @@ public final class MacroRun {
                 }
                 return true; // one command per tick
             } else if (step instanceof Macro.Wait w) {
-                host.show(Level.INFO, "waiting " + w.shown());
+                show(Level.INFO, "waiting " + w.shown());
                 startStep(frame, step, "wait", "wait " + w.shown());
                 waitUntil = now + w.ticks();
             } else if (step instanceof Macro.WaitFor w) {
@@ -208,7 +218,7 @@ public final class MacroRun {
                 startStep(frame, step, w.expect() ? "expect" : "waitfor", (w.expect() ? "expect " : "waitfor ")
                         + waitWho + (w.negate() ? " not" : "") + " told \"" + waitText + "\"");
                 if (!w.expect()) {
-                    host.show(Level.INFO, "waiting for " + waitWho + " to be told \"" + waitText + "\"");
+                    show(Level.INFO, "waiting for " + waitWho + " to be told \"" + waitText + "\"");
                 }
             } else if (step instanceof Macro.Run r) {
                 startStep(frame, step, "run", "run " + Args.substitute((r.macro() + " " + r.args()).strip(), frame.vars()));
@@ -218,12 +228,12 @@ public final class MacroRun {
                 }
             } else if (step instanceof Macro.Say s) {
                 String text = Args.substitute(s.text(), frame.vars());
-                host.show(Level.INFO, text);
+                show(Level.INFO, text);
                 startStep(frame, step, "say", "say " + text);
                 endStep("ok", null, null);
             } else if (step instanceof Macro.Pause p) {
                 String text = Args.substitute(p.text(), frame.vars());
-                host.show(Level.PAUSE, text.isBlank() ? "paused" : text);
+                show(Level.PAUSE, text.isBlank() ? "paused" : text);
                 startStep(frame, step, "pause", "pause " + text);
                 paused = true;
             }
@@ -331,18 +341,23 @@ public final class MacroRun {
             finish(Level.STOPPED, "stopped " + title + ": run " + name + ": " + e.getMessage() + where(frame, r));
             return;
         }
-        host.show(Level.INFO, "▶ " + describe(macro, vars));
+        show(Level.INFO, "▶ " + describe(macro, vars));
         frames.push(new Frame(macro, new LinkedHashMap<>(vars), new int[1]));
+    }
+
+    /** One of the engine's own lines, to whoever runs the macro: shown, and never told-log evidence. */
+    private void show(Level level, String text) {
+        told.quietly(() -> host.show(level, text));
     }
 
     private void pass(String text) {
         passed++;
-        host.show(Level.PASS, text);
+        show(Level.PASS, text);
     }
 
     private void fail(String text) {
         failed++;
-        host.show(Level.FAIL, text);
+        show(Level.FAIL, text);
     }
 
     private void finish(Level level, String text) {
@@ -350,7 +365,7 @@ public final class MacroRun {
         waitingFor = null;
         frames.clear();
         endStep("stopped", text, null); // a step still open when the run ends was cut short (/macro stop, a bad run)
-        host.show(level, text);
+        show(level, text);
         if (observer != null) {
             observer.ended(level == Level.DONE ? "done" : "stopped", text);
         }

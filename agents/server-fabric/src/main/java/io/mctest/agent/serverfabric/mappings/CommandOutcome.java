@@ -1,5 +1,7 @@
 package io.mctest.agent.serverfabric.mappings;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.function.Consumer;
 import net.minecraft.server.command.CommandOutput;
 import net.minecraft.server.command.ServerCommandSource;
@@ -24,6 +26,8 @@ public final class CommandOutcome {
     private boolean success;
     private int result;
     private boolean saidFailure;
+    /** The red messages the command told its source, the first few: what a refusal actually said. */
+    private final List<String> failureLines = new ArrayList<>();
 
     public CommandOutcome(String who, String command) {
         this.who = who;
@@ -46,10 +50,19 @@ public final class CommandOutcome {
         return !ran || !success || (result == 0 && saidFailure);
     }
 
-    /** Why it failed, for the macro's stop message; the command's own red message says the rest. */
+    /** Why it failed, for the macro's stop message, with the command's own red message when it said one. */
     public String why() {
         String what = who + "'s /" + command;
-        return !ran ? what + " didn't run" : what + " failed";
+        String said = failureText();
+        return (!ran ? what + " didn't run" : what + " failed") + (said != null ? ": " + said : "");
+    }
+
+    /**
+     * What the command said in red, a line per message (the first few), or null. A syntax error says two
+     * things: the error ("…see below for error") and the line under it showing where ({@code …<--[HERE]}).
+     */
+    public String failureText() {
+        return failureLines.isEmpty() ? null : String.join("\n", failureLines);
     }
 
     private final class Watching implements CommandOutput {
@@ -65,6 +78,9 @@ public final class CommandOutcome {
         public void sendMessage(Text message) {
             if (RED.equals(message.getStyle().getColor())) {
                 saidFailure = true;
+                if (failureLines.size() < 3) {
+                    failureLines.add(message.getString());
+                }
             }
             if (tap != null) {
                 tap.accept(message);

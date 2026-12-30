@@ -30,7 +30,9 @@ import java.util.regex.Pattern;
  * instruction.
  *
  * <p>Run as {@code java -cp mc-test-agent-core.jar io.mctest.agent.core.bench.GuideCheck --macros <dir>
- * <guide.md>…}; exits 1 when it finds an error.
+ * <guide.md>…}; exits 1 when it finds an error. With {@code --calls <file>} it checks a list of macro calls instead,
+ * one per line ({@code name args}, a leading {@code /m} optional): how {@code mc-test validate-features} checks every
+ * {@code how: { macro, args }} of a project's features.yml with this same binder.
  */
 public final class GuideCheck {
 
@@ -63,6 +65,29 @@ public final class GuideCheck {
         public long errors() {
             return problems.stream().filter(Problem::isError).count();
         }
+    }
+
+    /**
+     * Checks one macro call per line ({@code name args}, a leading {@code /m} optional; blank lines skipped), with the
+     * same rules as a call in a guide. Problems carry the line of the call.
+     */
+    public static Report checkCalls(String file, String text, MacroLibrary library) {
+        List<Problem> problems = new ArrayList<>();
+        int calls = 0;
+        Map<String, String> sampleBuiltIns = new HashMap<>();
+        sampleBuiltIns.put("me", "Tester");
+        String[] lines = text.split("\r?\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String call = lines[i].strip();
+            if (call.isEmpty()) {
+                continue;
+            }
+            if (!call.startsWith("/")) {
+                call = "/m " + call;
+            }
+            calls += checkCall(file, i + 1, call, library, sampleBuiltIns, problems);
+        }
+        return new Report(problems, calls);
     }
 
     public static Report check(String file, String text, MacroLibrary library) {
@@ -210,15 +235,18 @@ public final class GuideCheck {
         PrintStream out = new PrintStream(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
         List<Path> folders = new ArrayList<>();
         List<Path> guides = new ArrayList<>();
+        List<Path> callLists = new ArrayList<>();
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--macros") && i + 1 < args.length) {
                 folders.add(Path.of(args[++i]));
+            } else if (args[i].equals("--calls") && i + 1 < args.length) {
+                callLists.add(Path.of(args[++i]));
             } else {
                 guides.add(Path.of(args[i]));
             }
         }
-        if (guides.isEmpty()) {
-            System.err.println("usage: GuideCheck --macros <folder> [--macros <folder>…] <guide.md>…");
+        if (guides.isEmpty() && callLists.isEmpty()) {
+            System.err.println("usage: GuideCheck --macros <folder> [--macros <folder>…] <guide.md>… | --calls <file>");
             System.exit(2);
         }
         MacroLibrary library = new MacroLibrary(folders);
@@ -227,6 +255,12 @@ public final class GuideCheck {
         for (Path guide : guides) {
             Report report = check(guide.toString().replace('\\', '/'),
                     Files.readString(guide, StandardCharsets.UTF_8), library);
+            all.addAll(report.problems());
+            calls += report.calls();
+        }
+        for (Path list : callLists) {
+            Report report = checkCalls(list.toString().replace('\\', '/'),
+                    Files.readString(list, StandardCharsets.UTF_8), library);
             all.addAll(report.problems());
             calls += report.calls();
         }

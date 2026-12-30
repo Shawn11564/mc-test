@@ -49,6 +49,27 @@ public final class ScreenHandlers {
      * actually changed.
      */
     public static void register(Dispatch dispatch, ClientBridge bridge, EventBus events) {
+        for (String method : List.of("world.useBlock", "world.attackBlock", "world.setHeldItem", "world.look", "world.move")) {
+            dispatch.register(method, "worldInteraction", (session, params) -> bridge.worldAction(method, params));
+        }
+        dispatch.register("world.getPlayerView", "playerDiscovery", (session, params) -> bridge.playerView());
+        dispatch.register("world.suggestCommands", "playerDiscovery", (session, params) -> {
+            String prefix = optString(params, "prefix");
+            if (prefix == null || prefix.length() > 256 || prefix.contains("\n") || prefix.contains("\r")) {
+                throw McTestException.invalidParams("prefix must be a command of at most 256 characters");
+            }
+            if (prefix.startsWith("/")) prefix = prefix.substring(1);
+            JsonArray commands = new JsonArray();
+            try {
+                for (String command : bridge.suggestCommands(prefix).get(10, java.util.concurrent.TimeUnit.SECONDS)) commands.add(command);
+            } catch (Exception error) {
+                throw McTestException.worldNotReady("Command suggestions unavailable: " + error.getMessage());
+            }
+            JsonObject result = new JsonObject();
+            result.addProperty("ok", true);
+            result.add("commands", commands);
+            return result;
+        });
         dispatch.register("screen.get", "clientScreens", (session, params) -> screenGet(bridge));
         dispatch.register("screen.listElements", "clientScreens",
                 (session, params) -> listElements(bridge, params));

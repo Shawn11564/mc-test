@@ -64,9 +64,10 @@ import org.slf4j.Logger;
  * The in-game {@code /macro} command (docs/MACROS.md) on Fabric: saved, parameterized command groups for manual
  * play testing, read from the project's {@code .macro} files. The Yarn twin of server-neoforge's
  * {@code MacroCommands}; the engine (parsing, arguments, running, the told-log, recording) is the shared
- * game-free {@code io.mctest.agent.core.bench}. A bench convenience next to {@code /actor}. The runner can also
- * start one over MCTP ({@code bench.runMacro}, a spike) and then judges each {@code expect} itself from the
- * evidence the run reports: the agent's own ✔/✘ is only ever a hint.
+ * game-free {@code io.mctest.agent.core.bench}. A bench convenience next to {@code /actor}, and a test path: the
+ * runner starts one over MCTP ({@code bench.runMacro}, PROTOCOL.md §7.5) and judges each check itself from the
+ * evidence the run reports; the agent's own ✔/✘ is only ever a hint. Every run, a {@code /m} typed in game
+ * included, reports itself as {@code event.macro*} events, so a watcher ({@code mc-test watch}) sees and judges it too.
  *
  * <pre>
  * /macro                        — the macro menu: every macro, drag them around, open one to see and edit it
@@ -99,6 +100,16 @@ public final class MacroCommands {
     private final ToldLog told = new ToldLog();
     private final CommandLog commandLog = new CommandLog();
     private final Map<String, MacroRun> runs = new LinkedHashMap<>();
+    /**
+     * Runs by id, for {@code bench.stopMacro} and {@code bench.continueMacro}; a few finished ones stay so a late stop
+     * answers "already done" rather than "no such run". Server thread only.
+     */
+    private final Map<String, MacroRun> byRunId = new LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, MacroRun> eldest) {
+            return size() > 64;
+        }
+    };
     /** Each invoker's last macro and its arguments, for {@code /macro again}. */
     private final Map<String, Map.Entry<String, Map<String, String>>> lastRun = new HashMap<>();
     private MinecraftServer server;
@@ -111,7 +122,7 @@ public final class MacroCommands {
     private final Deque<Runnable> later = new ArrayDeque<>();
     /** Who asked for text through chat from the menu, and when: the menu opens again once their command works. */
     private final Map<String, Long> reopen = new HashMap<>();
-    /** The MCTP server's event bus once it is up (null before), for {@code bench.runMacro}'s step events. */
+    /** The MCTP server's event bus once it is up (null before): every run's {@code event.macro*} go through it. */
     private final Supplier<EventBus> events;
 
     private MacroCommands(FakePlayerManager actors, Names names, MacroLibrary library, Supplier<EventBus> events) {
@@ -144,7 +155,7 @@ public final class MacroCommands {
     }
 
     /**
-     * {@code bench.runMacro} params {@code { sessionId, name, args?, as? }} (PROTOCOL.md §7.5, provisional): starts
+     * {@code bench.runMacro} params {@code { sessionId, name, args?, as? }} (PROTOCOL.md §7.5): starts
      * macro {@code name} with {@code args} (as typed after {@code /m <name>}) as the console, or as the agent-owned
      * actor {@code as}, and answers at once with its {@code runId}. The run then reports itself through
      * {@link MacroEvents}; the runner judges every check from the evidence it carries.
@@ -156,7 +167,7 @@ public final class MacroCommands {
         if (as != null && !actors.isActor(as)) {
             throw McTestException.invalidParams("bench.runMacro: " + as + " is not an agent-owned actor");
         }
-        String runId = "mr_" + UUID.randomUUID().toString().substring(0, 8);
+        String runId = newRunId();
         String error = names.call(() -> {
             if (server == null) {
                 return "the server isn't ticking yet";
@@ -187,8 +198,9 @@ public final class MacroCommands {
                 return "already running " + current.title() + " as " + who;
             }
             MacroRun run = new MacroRun(library, macro, vars, builtIns(source), new Host(who), told)
-                    .observe(new MacroEvents(runId, events));
+                    .observe(new MacroEvents(runId, session.id, who, args, MacroEvents.STARTED_BY_MCTP, events));
             runs.put(who, run);
+            byRunId.put(runId, run);
             return null;
         }, Params.timeoutMs(params, 5000));
         if (error != null) {
@@ -198,6 +210,59 @@ public final class MacroCommands {
         result.addProperty("ok", true);
         result.addProperty("runId", runId);
         return result;
+    }
+
+    /**
+     * {@code bench.stopMacro} params {@code { sessionId, runId }} (PROTOCOL.md §7.5): ends the run as {@code /macro stop}
+     * would, so its open step ends {@code stopped}, then the run. {@code stopped} is false when it had already finished.
+     * How the runner keeps an unattended run from hanging. An unknown run id is {@code -32602}.
+     */
+    public JsonObject stopMacro(McTestSession session, JsonObject params) throws McTestException {
+        String runId = Params.requireString(params, "runId");
+        Boolean stopped = names.call(() -> {
+            MacroRun run = byRunId.get(runId);
+            if (run == null) {
+                return null;
+            }
+            if (run.finished()) {
+                return false;
+            }
+            run.stop();
+            return true;
+        }, Params.timeoutMs(params, 5000));
+        if (stopped == null) {
+            throw McTestException.invalidParams("bench.stopMacro: no macro run " + runId);
+        }
+        JsonObject result = new JsonObject();
+        result.addProperty("ok", true);
+        result.addProperty("runId", runId);
+        result.addProperty("stopped", stopped);
+        return result;
+    }
+
+    /**
+     * {@code bench.continueMacro} params {@code { sessionId, runId }} (PROTOCOL.md §7.5): goes on after a {@code pause}
+     * step, as {@code /macro continue} would. {@code resumed} is false when the run wasn't paused.
+     */
+    public JsonObject continueMacro(McTestSession session, JsonObject params) throws McTestException {
+        String runId = Params.requireString(params, "runId");
+        Boolean resumed = names.call(() -> {
+            MacroRun run = byRunId.get(runId);
+            return run == null ? null : run.resume();
+        }, Params.timeoutMs(params, 5000));
+        if (resumed == null) {
+            throw McTestException.invalidParams("bench.continueMacro: no macro run " + runId);
+        }
+        JsonObject result = new JsonObject();
+        result.addProperty("ok", true);
+        result.addProperty("runId", runId);
+        result.addProperty("resumed", resumed);
+        return result;
+    }
+
+    /** {@code mr_} and eight hex digits: how every run is named on the wire, whoever started it. */
+    private static String newRunId() {
+        return "mr_" + UUID.randomUUID().toString().substring(0, 8);
     }
 
     /** From {@code mixin/CommandManagerMixin}: a command is about to execute. */
@@ -371,7 +436,7 @@ public final class MacroCommands {
         } catch (Args.BindException e) {
             return e.getMessage();
         }
-        return start(source, macro, vars);
+        return start(source, macro, vars, args);
     }
 
     private int again(CommandContext<ServerCommandSource> ctx, String args) {
@@ -393,10 +458,16 @@ public final class MacroCommands {
         } catch (Args.BindException e) {
             return e.getMessage();
         }
-        return start(source, macro, vars);
+        return start(source, macro, vars, args);
     }
 
-    private String start(ServerCommandSource source, Macro macro, Map<String, String> vars) {
+    /**
+     * Starts a run typed in game (or at the console, or by the menu). It reports itself as {@code event.macro*} like a
+     * {@code bench.runMacro} run, with no session, so a watcher judges it too (spec/50 D7).
+     *
+     * @param typed the values as typed after the macro's name.
+     */
+    private String start(ServerCommandSource source, Macro macro, Map<String, String> vars, String typed) {
         String who = source.getName();
         MacroRun current = runs.get(who);
         if (current != null && !current.finished()) {
@@ -406,8 +477,11 @@ public final class MacroCommands {
         Map<String, String> args = new LinkedHashMap<>(vars);
         args.keySet().removeAll(Args.BUILT_INS);
         lastRun.put(who, Map.entry(macro.name(), args));
-        MacroRun run = new MacroRun(library, macro, vars, builtIns(source), new Host(who), told);
+        String runId = newRunId();
+        MacroRun run = new MacroRun(library, macro, vars, builtIns(source), new Host(who), told)
+                .observe(new MacroEvents(runId, null, who, typed, MacroEvents.STARTED_BY_COMMAND, events));
         runs.put(who, run);
+        byRunId.put(runId, run);
         return null;
     }
 
@@ -485,7 +559,8 @@ public final class MacroCommands {
                 names.setActorCommandObserver(null);
             }
             if (mine.failed()) {
-                return "see the red message above";
+                // What the command said in red is the reason; a runner reading the step has no "above" to look at.
+                return mine.failureText() != null ? mine.failureText() : "see the red message above";
             }
             for (CommandOutcome outcome : actorCommands) {
                 if (outcome.failed()) {

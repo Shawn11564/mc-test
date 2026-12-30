@@ -30,9 +30,29 @@ public final class ToldLog {
 
     private final Map<String, Deque<Entry>> byPlayer = new HashMap<>();
     private long seq;
+    /**
+     * How deep this thread is in {@link #quietly}: the macro engine's own lines (its step echo, ✔/✘, notes) reach
+     * an actor's told log synchronously, on the thread that sends them, and must never become evidence.
+     */
+    private final ThreadLocal<int[]> quiet = ThreadLocal.withInitial(() -> new int[1]);
+
+    /**
+     * Runs {@code show} — the engine sending one of its own lines — with nothing it causes recorded. Run as an
+     * actor, a macro's ✔ line goes to that actor: recorded, a negated check would read its own echo (a false
+     * red), and a later check could read an earlier one's (a false green).
+     */
+    public void quietly(Runnable show) {
+        int[] depth = quiet.get();
+        depth[0]++;
+        try {
+            show.run();
+        } finally {
+            depth[0]--;
+        }
+    }
 
     public synchronized void record(String who, String text) {
-        if (text == null || text.isBlank()) {
+        if (text == null || text.isBlank() || quiet.get()[0] > 0) {
             return;
         }
         Deque<Entry> entries = byPlayer.computeIfAbsent(key(who), k -> new ArrayDeque<>());
