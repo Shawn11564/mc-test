@@ -23,11 +23,14 @@ import org.java_websocket.server.WebSocketServer;
  */
 public final class MctpServer extends WebSocketServer {
 
+    private static final long LOST_WRITE_CHECK_MS = 25;
+
     private final Dispatch dispatch;
     private final LogSink log;
     private final EventBus events;
     private final int port;
     private volatile boolean started;
+    private volatile boolean stopping;
 
     public MctpServer(String host, int port, Dispatch dispatch, LogSink log) {
         super(new InetSocketAddress(host, port), buildDrafts());
@@ -63,6 +66,34 @@ public final class MctpServer extends WebSocketServer {
         }
     }
 
+    @Override
+    public void stop(int timeout, String closeMessage) throws InterruptedException {
+        stopping = true;
+        super.stop(timeout, closeMessage);
+    }
+
+    /**
+     * Ask again for every write that is still waiting. Java-WebSocket (1.5.7, and 1.6.1 too) can lose
+     * one: its selector thread keeps a connection marked writable after writing, so a later read also
+     * runs a write pass. When an answer (or a close) is queued during that pass, the pass ends by
+     * waiting for reads only, and the answer stays unsent until the next keep-alive ping, up to 60 s.
+     * Asking for a write that isn't lost does nothing.
+     */
+    private void resendLostWrites() {
+        while (!stopping) {
+            for (WebSocket conn : getConnections()) {
+                if (conn.hasBufferedData() || conn.isFlushAndClose()) {
+                    onWriteDemand(conn);
+                }
+            }
+            try {
+                Thread.sleep(LOST_WRITE_CHECK_MS);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
     /** Restricts the accepted sub-protocol to {@code mctp.v1} (PROTOCOL.md §2.1). */
     private static List<Draft> buildDrafts() {
         IProtocol protocol = new Protocol(MctpProtocol.SUBPROTOCOL);
@@ -94,6 +125,9 @@ public final class MctpServer extends WebSocketServer {
     @Override
     public void onStart() {
         started = true;
+        Thread writes = new Thread(this::resendLostWrites, "mctp-lost-writes");
+        writes.setDaemon(true);
+        writes.start();
         log.log("INFO", "MCTP listening on :" + port);
     }
 
