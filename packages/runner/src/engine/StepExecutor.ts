@@ -22,6 +22,27 @@ import {
   type TruthItem,
 } from "./TruthMatch.js";
 import { captureScreenshot, type ScreenshotArtifact } from "../report/screenshots.js";
+import type { SkipInfo } from "../model/result.js";
+import {
+  MacroStartError,
+  describeMacroRequest,
+  parseMacroShorthand,
+  runJudgedMacro,
+  type JudgedMacroRun,
+  type MacroRequest,
+  type MacroRunHooks,
+} from "./BenchMacros.js";
+
+/** A `macro` step's request: `macro: "name args"` (what follows `/m`), or `{ name, args?, as?, timeoutMs? }`. */
+export function macroRequestOf(args: unknown): MacroRequest {
+  if (typeof args === "string") return parseMacroShorthand(args);
+  const a = asObject(args);
+  return {
+    name: String(a["name"] ?? ""),
+    ...(a["args"] !== undefined ? { args: String(a["args"]) } : {}),
+    ...(a["as"] !== undefined ? { as: String(a["as"]) } : {}),
+  };
+}
 
 /**
  * A step verb's capability requirement: a single key, an **anyOf** group (the
@@ -40,6 +61,18 @@ export type StepCapReq = CapabilityKey | readonly CapabilityKey[] | null;
  * `screenshot` stay single-keyed — both GUI drivers advertise `typeText`/
  * `pressKey`; only the in-process/pixel drivers advertise `screenshot`.
  */
+/** The longest a `wait` step may hold: it is for filming, never for waiting out a race. */
+export const MAX_WAIT_MS = 60_000;
+
+/** A `wait` step's hold: `wait: 1500` or `wait: { ms: 1500 }`. Throws on anything else. */
+export function waitMsOf(args: unknown): number {
+  const ms = typeof args === "number" ? args : typeof args === "object" && args ? (args as { ms?: unknown }).ms : undefined;
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0 || ms > MAX_WAIT_MS) {
+    throw new Error(`wait takes a hold in milliseconds from 0 to ${MAX_WAIT_MS} (got ${JSON.stringify(args)})`);
+  }
+  return ms;
+}
+
 export const VERB_CAPABILITY: Record<StepVerb, StepCapReq> = {
   join: null,
   leave: null,
@@ -53,6 +86,8 @@ export const VERB_CAPABILITY: Record<StepVerb, StepCapReq> = {
   type: "typeText",
   press: "pressKey",
   screenshot: "screenshot",
+  // A runner-side hold for filmed runs: nothing to negotiate.
+  wait: null,
   // World interaction: acting on the world AS the player. A driver that can only
   // read/observe (server-truth agent, pixel stub) does not advertise it, so these
   // steps honestly SKIP there rather than pretending to click.
@@ -76,7 +111,39 @@ export const VERB_CAPABILITY: Record<StepVerb, StepCapReq> = {
   // only spawn (Carpet backend) does not register `player.act`, and the call
   // fails loudly as METHOD_NOT_SUPPORTED rather than silently doing nothing.
   act: "fakePlayers",
+  // A saved macro, run by the server agent and judged here (PROTOCOL.md §7.5).
+  macro: "benchMacros",
 };
+
+/**
+ * A step that failed with a known classification: `failureType` becomes the
+ * test's `failure.type` (so results.json can tell a broken check — `fail` — from
+ * a run that never got a clean read — `error`), and `expected`/`actual` say
+ * what was demanded and what happened, for the stream's failure box.
+ */
+export class StepFailure extends Error {
+  constructor(
+    message: string,
+    readonly failureType: string,
+    readonly expected?: string,
+    readonly actual?: string,
+  ) {
+    super(message);
+    this.name = "StepFailure";
+  }
+}
+
+/**
+ * A step that could not be judged here and must not read as a pass — e.g. a
+ * macro that paused for a step only a person can do, on a run nobody attends.
+ * The Runner records it as a skip and ends the case skipped.
+ */
+export class StepSkip extends Error {
+  constructor(readonly skip: SkipInfo) {
+    super(skip.message);
+    this.name = "StepSkip";
+  }
+}
 
 /** Context the executor needs from provisioning (the live server endpoint). */
 export interface ExecContext {
@@ -103,6 +170,14 @@ export interface ExecContext {
    * changing. Called zero-or-more times per step.
    */
   onArtifact?: (artifact: ScreenshotArtifact) => void;
+  /**
+   * Live hooks for a `macro` step: the Runner streams each macro step as it
+   * starts and ends, and (with `--at-bench`) asks the person at the bench
+   * through `onPause`. Absent → the run is followed silently and unattended.
+   */
+  macroHooks?: MacroRunHooks;
+  /** Receives a `macro` step's whole judged run, whatever its verdict (the Runner records it on the step). */
+  onMacroRun?: (run: JudgedMacroRun) => void;
   /**
    * Set by the Runner when the session is driven by the cost-1 `server` driver:
    * the primary connection is a server-truth agent, not a player surface, so
@@ -137,7 +212,7 @@ function toSelector(v: unknown): Selector {
   }
   const o = asObject(v);
   // A click step's args ARE the selector (minus any non-selector control keys).
-  const { timeoutMs: _t, intervalMs: _i, ...rest } = o;
+  const { timeoutMs: _t, intervalMs: _i, clickType: _c, ...rest } = o;
   return rest as Selector;
 }
 
@@ -344,6 +419,12 @@ export async function executeStep(
   step: { verb: StepVerb; args: unknown },
   ctx: ExecContext,
 ): Promise<string> {
+  // A hold is the runner's own: no session is involved.
+  if (step.verb === "wait") {
+    const ms = waitMsOf(step.args);
+    await new Promise<void>((r) => setTimeout(r, ms));
+    return `waited ${ms} ms`;
+  }
   const session = router(VERB_CAPABILITY[step.verb]);
   if (!session) {
     // Defensive: the Runner skips a step before calling us when no connection
@@ -403,11 +484,13 @@ export async function executeStep(
     case "click": {
       const selector = toSelector(step.args);
       const timeoutMs = (a["timeoutMs"] as number | undefined) ?? 6000;
+      // `clickType: double` sends the packets a vanilla client sends for a double-click.
+      const clickType = typeof a["clickType"] === "string" ? a["clickType"] : undefined;
       const result = await withSelectorWaits<ClickResult>(
-        () => session.call<ClickResult>("screen.clickElement", { selector }),
+        () => session.call<ClickResult>("screen.clickElement", { selector, ...(clickType ? { clickType } : {}) }),
         { timeoutMs },
       );
-      return `clicked ${describeSelector(selector)} (via ${result.resolved?.via ?? "?"})`;
+      return `${clickType === "double" ? "double-clicked" : "clicked"} ${describeSelector(selector)} (via ${result.resolved?.via ?? "?"})`;
     }
     case "type": {
       const result = await session.call<TypeTextResult>("screen.typeText", {
@@ -655,6 +738,35 @@ export async function executeStep(
       });
       const target = "handle" in who ? who.handle : who.name;
       return `${target} ${verb}${result.detail ? ` → ${result.detail}` : ""}`;
+    }
+    case "macro": {
+      const req = macroRequestOf(step.args);
+      if (!req.name) throw new Error('macro requires a name (e.g. macro: "greet Bob")');
+      let run: JudgedMacroRun;
+      try {
+        run = await runJudgedMacro(session, req, {
+          ...(typeof a["timeoutMs"] === "number" ? { timeoutMs: a["timeoutMs"] } : {}),
+          ...(ctx.macroHooks ? { hooks: ctx.macroHooks } : {}),
+        });
+      } catch (err) {
+        if (err instanceof MacroStartError) {
+          // The agent refused to start it: nothing ran, so nothing was judged.
+          throw new StepFailure(`could not start ${describeMacroRequest(req)}: ${err.message}`, "Error");
+        }
+        throw err;
+      }
+      ctx.onMacroRun?.(run);
+      if (run.verdict === "pass") return `${run.title} (as ${run.who}): ${run.reason}`;
+      if (run.verdict === "skip") {
+        throw new StepSkip({ category: "manual", reason: "NEEDS_A_PERSON", unmet: [], message: run.reason });
+      }
+      const failed = run.steps.find((s) => s.verdict === "fail");
+      throw new StepFailure(
+        `${run.title} (as ${run.who}): ${run.reason}`,
+        run.verdict === "error" ? "Error" : "MACRO_CHECK_FAILED",
+        failed?.expected,
+        failed?.actual,
+      );
     }
     default:
       throw new Error(`Unknown step verb: ${String(step.verb)}`);

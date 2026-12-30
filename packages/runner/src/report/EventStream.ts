@@ -16,6 +16,13 @@
  *    trellis draw the whole matrix before a single case has run.
  *  - there is no `step-skip` type: a skipped step is a `step-pass` carrying
  *    `status: "skip"`. The `status` field is authoritative, never the type name.
+ *  - a `macro` step (`<i>:macro`) streams the macro's own steps between its
+ *    start and end, labelled `<i>.<seq>:<kind>` with `parent: "<i>:macro"` and
+ *    the macro's `depth`/`kind`/`text`/`where`; a judged check's end carries
+ *    `expected`/`actual` and its evidence window (`who`, `told`, `windowMs`,
+ *    `closedBy`, the agent's `hint`). A `-/` command that failed and carried on
+ *    is a `step-pass` (`agentStatus: "carriedOn"`): a consumer turns a case red
+ *    on any `step-fail`.
  */
 import { appendFileSync, mkdirSync, openSync, closeSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -49,8 +56,46 @@ export interface EventDeclaredCase {
   config: Record<string, unknown>;
 }
 
+/** What a step event can say about the step itself (macro steps fill most of it). */
+export interface EventStepFields {
+  /** The step this one belongs to, e.g. `0:macro` for the macro's own steps. */
+  parent?: string;
+  /** `run` nesting inside a macro: 0 = the macro the step started. */
+  depth?: number;
+  /** A macro step's kind (command, wait, waitfor, expect, run, say, pause), or `macro` for the step that runs one. */
+  kind?: string;
+  /** The step as it ran, placeholders filled. */
+  text?: string;
+  /** `file:line` of a macro step. */
+  where?: string;
+}
+
+/** A judged check's evidence on its step's end (macro `waitfor`/`expect`). */
+export interface EventCheckFields {
+  who?: string;
+  told?: Array<{ seq: number; text: string }>;
+  windowMs?: number;
+  closedBy?: string;
+  /** The agent's own reading: never the verdict (`status` is). */
+  hint?: string;
+  /** How the agent says the step ended: ok, carriedOn, failed, observed, stopped. */
+  agentStatus?: string;
+}
+
+/** Feature-map fields a case announces itself with (`mc-test run --features`, `mc-test watch`). */
+export interface EventCaseFields {
+  /** The `features.yml` expectation this case judges. */
+  expectation?: string;
+  feature?: string;
+  section?: string;
+  /** How the expectation is tested: macro, mctest or hand. */
+  how?: string;
+  /** `run` (this runner started it) or `bench` (a macro someone ran on the bench server, seen by `mc-test watch`). */
+  origin?: string;
+}
+
 /** The on-the-wire event object (fields present only when meaningful). */
-export interface McTestEvent {
+export interface McTestEvent extends EventStepFields, EventCheckFields, EventCaseFields {
   type: McTestEventType;
   timestamp: string;
   caseId?: string;
@@ -72,6 +117,17 @@ export interface McTestEvent {
 
 const drop = <T extends Record<string, unknown>>(event: T): T =>
   Object.fromEntries(Object.entries(event).filter(([, value]) => value !== undefined)) as T;
+
+/** The feature-map identity a report row carries, in the stream's spelling. */
+export function caseFieldsOf(result: ResultCase): EventCaseFields {
+  return drop({
+    expectation: result.expectation,
+    feature: result.feature,
+    section: result.section,
+    how: result.how,
+    origin: result.origin,
+  });
+}
 
 /**
  * Emits the stream. Every method is fire-and-forget and MUST never throw into a
@@ -104,13 +160,13 @@ export class EventStream {
     this.emit({ type: "run-start", timestamp: "", cases, summary });
   }
 
-  caseStart(caseId: string, config: Record<string, unknown>): void {
+  caseStart(caseId: string, config: Record<string, unknown>, extra: EventCaseFields = {}): void {
     this.started.add(caseId);
-    this.emit({ type: "case-start", timestamp: "", caseId, config });
+    this.emit({ type: "case-start", timestamp: "", caseId, config, ...extra });
   }
 
-  stepStart(caseId: string, step: string): void {
-    this.emit({ type: "step-start", timestamp: "", caseId, step });
+  stepStart(caseId: string, step: string, extra: EventStepFields = {}): void {
+    this.emit({ type: "step-start", timestamp: "", caseId, step, ...extra });
   }
 
   stepEnd(
@@ -118,7 +174,9 @@ export class EventStream {
     step: string,
     status: CaseStatus,
     ms: number,
-    extra: Pick<McTestEvent, "detail" | "expected" | "actual" | "evidence" | "skipReason"> = {},
+    extra: Pick<McTestEvent, "detail" | "expected" | "actual" | "evidence" | "skipReason"> &
+      EventStepFields &
+      EventCheckFields = {},
   ): void {
     this.emit({
       type: status === "fail" || status === "error" ? "step-fail" : "step-pass",
@@ -148,6 +206,7 @@ export class EventStream {
       skipReason: result.skip_reason,
       invariantRef: result.invariant_ref,
       exception: result.exception,
+      ...caseFieldsOf(result),
     });
   }
 
@@ -159,7 +218,7 @@ export class EventStream {
    */
   ensureAnnounced(result: ResultCase): void {
     if (this.started.has(result.id)) return;
-    this.caseStart(result.id, result.config);
+    this.caseStart(result.id, result.config, caseFieldsOf(result));
     this.caseEnd(result);
   }
 
@@ -193,18 +252,38 @@ export class EventStream {
 /**
  * Open the stream named by `--events`: bare (`true`) or `stdout` writes NDJSON to
  * stdout beside the human output (a consumer ignores non-JSON lines); `stderr`
- * keeps stdout clean; anything else is a file path, truncated at open.
+ * keeps stdout clean; anything else is a file path, truncated at open. Several
+ * sinks, comma-separated (`stdout,build/report/events.ndjson`), each get every
+ * line: a live view reads stdout while the file keeps the run for a replay. A
+ * sink that fails stops on its own; the others carry on.
  */
 export function openEventStream(spec: string | undefined): EventStream | undefined {
   if (spec === undefined || spec === "false" || spec === "") return undefined;
-  if (spec === "true" || spec === "stdout") {
-    return new EventStream((line) => process.stdout.write(line));
-  }
-  if (spec === "stderr") return new EventStream((line) => process.stderr.write(line));
+  const sinks = (spec === "true" ? "stdout" : spec)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => ({ write: openSink(s), broken: false }));
+  if (!sinks.length) return undefined;
+  return new EventStream((line) => {
+    for (const sink of sinks) {
+      if (sink.broken) continue;
+      try {
+        sink.write(line);
+      } catch {
+        sink.broken = true;
+      }
+    }
+  });
+}
+
+function openSink(spec: string): (line: string) => void {
+  if (spec === "stdout") return (line) => process.stdout.write(line);
+  if (spec === "stderr") return (line) => process.stderr.write(line);
   const path = resolve(spec);
   mkdirSync(dirname(path), { recursive: true });
   closeSync(openSync(path, "w")); // truncate: one file per run, never appended across runs
-  return new EventStream((line) => appendFileSync(path, line, "utf8"));
+  return (line) => appendFileSync(path, line, "utf8");
 }
 
 /** Parse one NDJSON line; non-JSON console output returns `null`. */
@@ -227,8 +306,12 @@ export interface ReplayedRun {
     id: string;
     config: Record<string, unknown>;
     status: CaseStatus;
+    expectation?: string;
+    origin?: string;
     ms: number;
-    steps: Array<{ step: string; status: CaseStatus; ms: number; detail?: string }>;
+    steps: Array<
+      { step: string; status: CaseStatus; ms: number; detail?: string; expected?: string; actual?: string } & EventStepFields
+    >;
     failedStep?: string;
     expected?: string;
     actual?: string;
@@ -274,8 +357,15 @@ export function replayEvents(lines: Iterable<string>): ReplayedRun {
     }
     if (!event.caseId) continue;
     const entry = ensure(event.caseId, event.config);
+    if (event.expectation) entry.expectation = event.expectation;
+    if (event.origin) entry.origin = event.origin;
     if (event.type === "step-start") {
-      entry.steps.push({ step: event.step ?? `step ${entry.steps.length}`, status: "skip", ms: 0 });
+      entry.steps.push({
+        step: event.step ?? `step ${entry.steps.length}`,
+        status: "skip",
+        ms: 0,
+        ...drop({ parent: event.parent, depth: event.depth, kind: event.kind, text: event.text, where: event.where }),
+      });
       continue;
     }
     if (event.type === "step-pass" || event.type === "step-fail") {
@@ -286,6 +376,8 @@ export function replayEvents(lines: Iterable<string>): ReplayedRun {
       step.status = event.status ?? (event.type === "step-fail" ? "fail" : "pass");
       step.ms = event.ms ?? 0;
       if (event.detail) step.detail = event.detail;
+      if (event.expected) step.expected = event.expected;
+      if (event.actual) step.actual = event.actual;
       continue;
     }
     if (event.type === "case-end") {

@@ -13,7 +13,7 @@
  * unit-tested; the actual install+boot is acceptance-only (needs network + a JDK).
  */
 import { mkdirSync, writeFileSync, createWriteStream, existsSync, cpSync, readdirSync, statSync } from "node:fs";
-import { join, resolve, basename, relative } from "node:path";
+import { join, resolve, basename, relative, dirname } from "node:path";
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -76,6 +76,13 @@ export interface ModdedProvisionOptions {
    * would re-run the installer over a populated dir — left unshared. Default `true`.
    */
   shareRuntime?: boolean;
+  /**
+   * Extra JVM options for the server process, after the heap defaults (`-Xms1G -Xmx2G`) and before the jar or `@args`
+   * file — e.g. the JaCoCo `-javaagent:` coverage capture (spec/50 §4.3). A target's `jvmArgs` (mc-test.yml) land here.
+   */
+  jvmArgs?: string[];
+  /** Extra environment for the server process (e.g. `MCTEST_MACROS`, the folders `/macro` reads). */
+  env?: Record<string, string>;
 }
 
 const FABRIC_META = "https://meta.fabricmc.net/v2";
@@ -173,17 +180,24 @@ async function resolveLoaderInstaller(opts: ModdedProvisionOptions, loader: "for
 
 /** Run a forge/neoforge installer (`--installServer <dir>`) and await completion. */
 async function runInstaller(java: string, installerJar: string, instanceDir: string, onLog?: (l: string) => void): Promise<void> {
+  const logPath = join(instanceDir, "logs", "installer.log");
+  mkdirSync(dirname(logPath), { recursive: true });
+  const log = createWriteStream(logPath);
+  let tail = "";
   await new Promise<void>((res, rej) => {
     const proc = spawn(java, ["-jar", installerJar, "--installServer", instanceDir], {
       cwd: instanceDir,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    proc.stdout?.on("data", (d) => onLog?.(d.toString()));
-    proc.stderr?.on("data", (d) => onLog?.(d.toString()));
-    proc.once("error", rej);
-    proc.once("exit", (code) =>
-      code === 0 ? res() : rej(new Error(`loader installer exited ${code ?? "?"} (${basename(installerJar)})`)),
-    );
+    const record = (data: Buffer) => { log.write(data); const text = data.toString(); tail = (tail + text).slice(-4000); onLog?.(text); };
+    proc.stdout?.on("data", record);
+    proc.stderr?.on("data", record);
+    proc.once("error", error => { log.end(); rej(error); });
+    proc.once("exit", code => {
+      log.end();
+      if (code === 0) res();
+      else rej(new Error(`loader installer exited ${code ?? "?"} (${basename(installerJar)}): ${tail.trim()} (log: ${logPath})`));
+    });
   });
 }
 
@@ -295,9 +309,12 @@ export async function provisionModded(opts: ModdedProvisionOptions): Promise<Pro
     runtimeKey = basename(jar);
     launch = { kind: "jar", java, jvmArgs: ["-Xms1G", "-Xmx2G"], jar, programArgs: ["nogui"], cwd: opts.instanceDir };
   }
+  // Extra JVM options (coverage capture, a target's jvmArgs) go after the heap defaults.
+  if (opts.jvmArgs?.length) launch = { ...launch, jvmArgs: [...launch.jvmArgs, ...opts.jvmArgs] };
   // The (single) modded agent's MCTP port travels via the env var it reads on init.
   const agentPort = agents[0]?.port;
-  if (agentPort !== undefined) launch = { ...launch, env: { MCTEST_AGENT_PORT: String(agentPort) } };
+  const env = { ...(opts.env ?? {}), ...(agentPort !== undefined ? { MCTEST_AGENT_PORT: String(agentPort) } : {}) };
+  if (Object.keys(env).length) launch = { ...launch, env };
 
   // Item D: warm boots junction libraries/cache/versions from a per-build cache (skip the
   // re-download); cold boots populate privately + publish on success. Off for Forge/NeoForge

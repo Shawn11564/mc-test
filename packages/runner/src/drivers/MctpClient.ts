@@ -29,11 +29,16 @@ interface Pending {
   reject: (err: Error) => void;
 }
 
+/** Receives every `event.*` notification the agent sends on this connection (PROTOCOL.md §3.6). */
+export type NotificationListener = (method: string, params: Record<string, unknown>) => void;
+
 /** A JSON-RPC 2.0 client over one WebSocket connection. */
 export class MctpClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
+  private readonly listeners = new Set<NotificationListener>();
+  private readonly closeListeners = new Set<() => void>();
 
   /** Open the connection (negotiating the `mctp.v1` sub-protocol). */
   connect(url: string, timeoutMs = 10000): Promise<void> {
@@ -50,18 +55,46 @@ export class MctpClient {
         reject(err);
       });
       ws.on("message", (data) => this.onMessage(data.toString()));
-      ws.on("close", () => this.failAll(new Error("MCTP connection closed")));
+      ws.on("close", () => {
+        this.failAll(new Error("MCTP connection closed"));
+        for (const listener of [...this.closeListeners]) {
+          try {
+            listener();
+          } catch {
+            /* a listener's bug is its own */
+          }
+        }
+      });
     });
   }
 
   private onMessage(raw: string): void {
-    let msg: { id?: number; result?: unknown; error?: { code: number; message?: string; data?: Record<string, unknown> } };
+    let msg: {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      result?: unknown;
+      error?: { code: number; message?: string; data?: Record<string, unknown> };
+    };
     try {
       msg = JSON.parse(raw);
     } catch {
       return;
     }
-    if (msg.id === undefined) return; // notification
+    if (msg.id === undefined) {
+      // A notification: hand it to every listener. A listener that throws must not
+      // take the connection (or the other listeners) down with it.
+      if (typeof msg.method === "string") {
+        for (const listener of [...this.listeners]) {
+          try {
+            listener(msg.method, msg.params ?? {});
+          } catch {
+            /* a listener's bug is its own */
+          }
+        }
+      }
+      return;
+    }
     const pending = this.pending.get(msg.id);
     if (!pending) return;
     this.pending.delete(msg.id);
@@ -76,6 +109,26 @@ export class MctpClient {
   private failAll(err: Error): void {
     for (const p of this.pending.values()) p.reject(err);
     this.pending.clear();
+  }
+
+  /**
+   * Listen to the agent's notifications (`event.*`). Returns the unsubscribe.
+   * Subscribe BEFORE the request that causes them: an agent may send the first
+   * event before it answers (a macro's first step can beat `bench.runMacro`'s reply).
+   */
+  onNotification(listener: NotificationListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Called once when the connection closes, for whatever reason. Returns the unsubscribe. */
+  onClose(listener: () => void): () => void {
+    this.closeListeners.add(listener);
+    return () => {
+      this.closeListeners.delete(listener);
+    };
   }
 
   /** Issue a request and await its result (rejects with `MctpRpcError` on an error response). */

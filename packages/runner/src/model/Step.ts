@@ -6,6 +6,7 @@
 import type { RequiredCapabilities, StepVerb } from "@mc-test/protocol";
 import type { MatrixCoverage, MatrixDefinition } from "../engine/MatrixExpansion.js";
 import type { ExceptEntry, ExpectBranch, InvariantAnnotation, Vec3 } from "../engine/Invariants.js";
+import type { ExpectationRef } from "./result.js";
 
 /** One normalized step: a canonical verb + its argument bag + optional per-step caps. */
 export interface NormalizedStep {
@@ -43,6 +44,14 @@ export interface NormalizedTest {
   except?: ExceptEntry[];
   /** Named positions `expect:` clauses refer to (`pos: "chest + $face"`). */
   anchors?: Record<string, Vec3>;
+  /** The `features.yml` expectation this test judges (`mc-test run --features`). */
+  expectation?: ExpectationRef;
+  /**
+   * A by-hand expectation (`how: { hand }`): no steps run; a person at the bench
+   * does it and says how it went (`--at-bench`), or the case is a skip that
+   * lists it as a to-do (spec/50 D6).
+   */
+  manual?: { instruction: string };
   /** Concrete case identity after matrix expansion (not authored directly). */
   matrixCase?: {
     id: string;

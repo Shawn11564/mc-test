@@ -3,6 +3,9 @@ node_modules/
 dist/
 build/
 coverage/
+# …but the runner's coverage *source* is code, not a report (2026-12-09: ignored by the line above, it never reached
+# git, so a clone or a remote_run copy could not build packages/runner).
+!packages/runner/src/coverage/
 *.tsbuildinfo
 .npm/
 .turbo/

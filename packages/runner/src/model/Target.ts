@@ -162,6 +162,14 @@ export interface MatrixTarget {
    */
   display?: "xvfb" | "desktop";
   /**
+   * The rendered client's offline player name (M4 `driver: inprocess`). Default
+   * `Tester`. A walkthrough that plays "you" as a named player (`Alice`) sets it,
+   * and lists it in `ops` when the script needs operator commands.
+   */
+  clientName?: string;
+  /** The rendered client's window (and Xvfb screen) size, `WIDTHxHEIGHT`. Default 1280x720 on Fabric, 854x480 on Forge/NeoForge. */
+  windowSize?: string;
+  /**
    * Co-selected server agents (M3): names of agents to provision alongside the
    * driver, e.g. `["server-bukkit"]`. Each is built, dropped into `plugins/`,
    * and given a second MCTP port; the runner connects them so truth/fixture/
@@ -190,6 +198,26 @@ export interface MatrixTarget {
   /** Boot timeout in seconds (server provisioning only). Omitted → provisioner default (240s Paper / 300s modded). */
   timeoutSec?: number;
   "online-mode"?: boolean;
+  /**
+   * Extra JVM options for the server process, after the heap defaults and before
+   * the jar or `@args` file (e.g. a debug agent). The coverage agent is added by
+   * `coverage:`, not here.
+   */
+  jvmArgs?: string[];
+  /**
+   * Code coverage of the SUT on this target (commandcenter spec/50 §4.3): the
+   * JaCoCo agent on the server JVM, one `.exec` per case, reported against the
+   * classes it instrumented. `includes` are JaCoCo class patterns
+   * (`dev.mrshawn.mapfactions.*`; `*` any characters, `?` one). `--coverage`
+   * on the CLI sets them for every selected target.
+   */
+  coverage?: { includes: string[]; excludes?: string[] };
+  /**
+   * The folder (or folders) of `.macro` files the server agent reads
+   * (`MCTEST_MACROS`, docs/MACROS.md §2) — what `macro` steps and
+   * `mc-test run --features` run. Relative to the working directory.
+   */
+  macros?: string | string[];
 }
 
 /** The whole matrix file. */

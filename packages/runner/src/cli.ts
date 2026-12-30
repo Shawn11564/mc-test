@@ -17,11 +17,11 @@
  * matrix). Multiple step files run as (test × target), aggregated into one JUnit.
  */
 import { resolve, join, dirname, basename } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
 import { execFileSync, execSync } from "node:child_process";
-import type { Capabilities } from "@mc-test/protocol";
+import { PROTOCOL_VERSION, type Capabilities } from "@mc-test/protocol";
 import { loadMatrix, findTarget, resolveWorld } from "./config/loadMatrix.js";
 import { loadSteps } from "./config/loadSteps.js";
 import { Runner, type ProvisionHandle, type TargetMeta, type AgentConn } from "./engine/Runner.js";
@@ -56,6 +56,7 @@ import {
   type ResultsReport,
 } from "./report/ResultsReporter.js";
 import { openEventStream, type EventDeclaredCase } from "./report/EventStream.js";
+import { onPath, videoOptionOf } from "./report/video.js";
 import { runValidation } from "./validate/Validate.js";
 import { writeHtml } from "./report/HtmlReporter.js";
 import { renderSkipMatrix } from "./report/SkipMatrix.js";
@@ -71,6 +72,31 @@ import {
 } from "./doctor/Preflight.js";
 import type { MatrixFile, MatrixTarget } from "./model/Target.js";
 import type { TestResult } from "./model/result.js";
+import { TargetCoverage, jacocoResource, resolveJacoco, type TargetCoverageReport } from "./coverage/Coverage.js";
+import { createInterface } from "node:readline";
+import {
+  allExpectations,
+  defaultFeaturesPath,
+  featureInSection,
+  formatProblem,
+  loadFeatures,
+  macroFolders,
+  selectExpectations,
+  validateFeatures,
+} from "./features/Features.js";
+import { planFeatureRun, setupGate, type FeatureRunPlan } from "./features/RunFeatures.js";
+import type { ByHandVerdict, CaseRunOptions } from "./engine/Runner.js";
+import { watchBench } from "./watch/Watch.js";
+import { MctpClient } from "./drivers/MctpClient.js";
+import { Session } from "./engine/Session.js";
+import { runJudgedMacro } from "./engine/BenchMacros.js";
+import { EXPLORE_INSTRUCTIONS, exploreTools } from "./explore/Explore.js";
+import { serveMcp } from "./mcp/StdioMcp.js";
+import { createHash } from "node:crypto";
+import { loadExplorationProfile } from "./explore/Profile.js";
+import { exploreBreadthFirst, attachExplorationCoverage } from "./explore/BreadthFirst.js";
+import { openPlayerExploration } from "./explore/PlayerRuntime.js";
+import { writeExplorationReport, explorationExitCode } from "./explore/ExplorationReporter.js";
 
 /**
  * The capabilities the Bukkit server agent advertises (PROTOCOL.md §6.3:
@@ -104,6 +130,8 @@ const SERVER_FABRIC_CAPABILITIES: Capabilities = {
   fakePlayers: true,
   chat: true,
   testIdTags: true,
+  // /macro and bench.runMacro (docs/MACROS.md, PROTOCOL.md §7.5): server-neoforge and server-fabric only.
+  benchMacros: true,
   loader: ["fabric", "quilt"],
 };
 
@@ -132,6 +160,8 @@ const SERVER_NEOFORGE_CAPABILITIES: Capabilities = {
   fakePlayers: true,
   chat: true,
   testIdTags: true,
+  // /macro and bench.runMacro (docs/MACROS.md, PROTOCOL.md §7.5): server-neoforge and server-fabric only.
+  benchMacros: true,
   loader: ["neoforge"],
 };
 
@@ -318,6 +348,7 @@ async function buildLaunchContext(
   target: MatrixTarget,
   cacheDir: string,
   clientJavaPath?: string,
+  filmable = false,
 ): Promise<DriverLaunchContext> {
   // `clientMods` (when given) states the CLIENT's set explicitly — the shape a
   // rendered-client-on-MODDED-SERVER row needs, where the two sides differ. Otherwise the
@@ -334,6 +365,9 @@ async function buildLaunchContext(
     ...(target.loader ? { loader: target.loader } : {}),
     ...(target.loaderVersion ? { loaderVersion: target.loaderVersion } : {}),
     ...(target.display ? { display: target.display } : {}),
+    ...(target.clientName ? { username: target.clientName } : {}),
+    ...(target.windowSize ? { windowSize: target.windowSize } : {}),
+    ...(filmable ? { filmable: true } : {}),
     ...(mods.length ? { mods } : {}),
     ...(clientJavaPath ? { javaPath: clientJavaPath } : {}),
     clientAgentJar: resolveClientAgentJar(target),
@@ -370,6 +404,18 @@ interface RunOpts {
   reuse: boolean;
   /** Share libraries/cache/versions across runs of a build (item D; `--no-share` disables). */
   shareRuntime: boolean;
+  /** Code coverage per target id, for targets with `coverage:` or under `--coverage` (spec/50 §4.3). */
+  coverage?: Map<string, TargetCoverage>;
+  /** `--video`: start rendered clients on a display they can be filmed from. */
+  filmable?: boolean;
+}
+
+
+/** `macros:` (one folder or several) → the `MCTEST_MACROS` value the server agent reads (docs/MACROS.md §2). */
+function macrosEnv(target: MatrixTarget): Record<string, string> {
+  const folders = target.macros === undefined ? [] : Array.isArray(target.macros) ? target.macros : [target.macros];
+  if (!folders.length) return {};
+  return { MCTEST_MACROS: folders.map((f) => resolve(f)).join(process.platform === "win32" ? ";" : ":") };
 }
 
 function buildProvision(
@@ -390,12 +436,23 @@ function buildProvision(
   const world = resolveWorld(matrix, target);
   const worldSnapshotPath = world?.snapshot?.path ? resolve(world.snapshot.path) : undefined;
   const agentJars = resolveAgentJars(target);
+  const coverage = runOpts.coverage?.get(target.id);
 
   return async () => {
-    const gamePort = await findFreePort(bindHost, from, to);
+    const leases: import("@mc-test/port-lease").PortLease[] = [];
+    const reserve = async () => {
+      const { leasePort } = await import("@mc-test/port-lease");
+      const lease = await leasePort({ host: bindHost, from, to });
+      leases.push(lease);
+      return lease.port;
+    };
+    const release = () => { for (const lease of leases) lease.release(); };
+    let activeCapture: Awaited<ReturnType<TargetCoverage["newBoot"]>> | undefined;
+    let activeServer: Awaited<ReturnType<typeof provisionServer>> | undefined;
+    try {
+    const gamePort = await reserve();
     // Each agent gets its own MCTP port, distinct from the game port and each other.
     const agentSpecs: AgentSpec[] = [];
-    let portCursor = gamePort + 1;
     for (const agent of agentJars) {
       // A co-selected agent whose built jar is absent (e.g. the acceptance-only
       // server-forge/neoforge shims not built in this lane) is DROPPED, not a hard
@@ -405,9 +462,8 @@ function buildProvision(
         console.warn(`  ⚠ agent '${agent.name}' jar not built (${agent.jarPath}) — dropped; its steps will skip`);
         continue;
       }
-      const agentPort = await findFreePort(bindHost, portCursor, to);
+      const agentPort = await reserve();
       agentSpecs.push({ name: agent.name, jarPath: agent.jarPath, port: agentPort });
-      portCursor = agentPort + 1;
     }
     // Ephemeral (default): a pid-suffixed dir the sweep can GC by dead-owner pid.
     // Reuse (rapid-dev): one stable dir per target, "reset" to a clean boot surface
@@ -465,35 +521,58 @@ function buildProvision(
     if (!serverIsBukkit && target.loaderInstaller && (target.loaderInstaller.path || target.loaderInstaller.url)) {
       installerJar = await resolveArtifact(target.loaderInstaller, cacheDir);
     }
-    const server = await provisionServer({
-      loader: target.loader,
-      mc: target.mc,
-      // The rendered-client rows name a mod loader but boot a PAPER server (server.paper); route by the
-      // server family the CLI already resolved, not the client loader (else a fabric-client row would try
-      // to provision a Fabric SERVER and fail on an undefined loaderVersion).
-      serverIsBukkit,
-      ...(target.loaderVersion ? { loaderVersion: target.loaderVersion } : {}),
-      build: target.server?.paper?.build ?? "latest",
-      ...(serverJar ? { serverJar } : {}),
-      ...(installerJar ? { installerJar } : {}),
-      javaPath,
-      bindHost,
-      gamePort,
-      instanceDir,
-      cacheDir,
-      plugins: resolvedPlugins,
-      mods: resolvedMods,
-      ...(agentSpecs.length ? { agents: agentSpecs } : {}),
-      ...(worldSnapshotPath ? { worldSnapshotPath } : {}),
-      ...(world?.levelName ? { levelName: world.levelName } : {}),
-      ...(target.serverProps ? { serverProps: target.serverProps } : {}),
-      ...(target.ops ? { ops: target.ops } : {}),
-      ...(target.timeoutSec ? { bootTimeoutMs: target.timeoutSec * 1000 } : {}),
-      eulaAccepted: prov.eulaAccepted ?? false,
-      ...(target.expectMods ? { expectModIds: target.expectMods } : {}),
-      shareRuntime: runOpts.shareRuntime,
-      onLog: () => {},
-    });
+    // Coverage (spec/50 §4.3): the JaCoCo agent rides on the server's JVM options, on its own port.
+    const capture = coverage ? await coverage.newBoot() : undefined;
+    activeCapture = capture;
+    const jvmArgs = [...(target.jvmArgs ?? []), ...(capture ? [capture.jvmArg] : [])];
+    const env = macrosEnv(target);
+    let server: Awaited<ReturnType<typeof provisionServer>>;
+    try {
+      server = await provisionServer({
+        loader: target.loader,
+        mc: target.mc,
+        // The rendered-client rows name a mod loader but boot a PAPER server (server.paper); route by the
+        // server family the CLI already resolved, not the client loader (else a fabric-client row would try
+        // to provision a Fabric SERVER and fail on an undefined loaderVersion).
+        serverIsBukkit,
+        ...(target.loaderVersion ? { loaderVersion: target.loaderVersion } : {}),
+        build: target.server?.paper?.build ?? "latest",
+        ...(serverJar ? { serverJar } : {}),
+        ...(installerJar ? { installerJar } : {}),
+        javaPath,
+        bindHost,
+        gamePort,
+        instanceDir,
+        cacheDir,
+        plugins: resolvedPlugins,
+        mods: resolvedMods,
+        ...(agentSpecs.length ? { agents: agentSpecs } : {}),
+        ...(worldSnapshotPath ? { worldSnapshotPath } : {}),
+        ...(world?.levelName ? { levelName: world.levelName } : {}),
+        ...(target.serverProps ? { serverProps: target.serverProps } : {}),
+        ...(target.ops ? { ops: target.ops } : {}),
+        ...(target.timeoutSec ? { bootTimeoutMs: target.timeoutSec * 1000 } : {}),
+        eulaAccepted: prov.eulaAccepted ?? false,
+        ...(target.expectMods ? { expectModIds: target.expectMods } : {}),
+        shareRuntime: runOpts.shareRuntime,
+        ...(jvmArgs.length ? { jvmArgs } : {}),
+        ...(Object.keys(env).length ? { env } : {}),
+        onLog: () => {},
+      });
+      activeServer = server;
+    } catch (err) {
+      capture?.release();
+      throw err;
+    }
+    if (coverage && capture) {
+      // Startup's hits are the boot's own; the SUT's jars (and the agents') supply the classes that never load.
+      await coverage.afterBoot(capture);
+      coverage.addJars([
+        ...resolvedPlugins.map((p) => p.path),
+        ...resolvedMods.map((m) => m.path),
+        ...agentSpecs.map((a) => a.jarPath),
+      ]);
+    }
     // Boot-log gate (F5): a target that DECLARED `expectMods` fails if the loader did not
     // load one (a hard `MOD_NOT_LOADED`). Without `expectMods` the modLoad signal is purely
     // informational (surfaced on the result). The MCTP `mod.loaded` assertion stays primary.
@@ -515,7 +594,16 @@ function buildProvision(
       logPath: server.logPath,
       ...(agentConns.length ? { agents: agentConns } : {}),
       ...(server.modLoad ? { modLoad: server.modLoad } : {}),
-      stop: server.stop,
+      ...(coverage && capture ? { coverage: { afterCase: (caseId: string) => coverage.afterCase(capture, caseId) } } : {}),
+      stop: async () => {
+        // What ran after the last case is the teardown's, dumped before the agent goes away.
+        try {
+          if (coverage && capture) await coverage.beforeStop(capture);
+        } finally {
+          try { await server.stop(); }
+          finally { capture?.release(); release(); }
+        }
+      },
       cleanup: async (failed: boolean) => {
         // Reuse keeps its stable dir for next run (it is reset, not removed). --keep
         // retains every env for inspection. keepOnFailure retains a FAILED env for
@@ -530,6 +618,11 @@ function buildProvision(
         }
       },
     };
+    } catch (error) {
+      try { await activeServer?.stop(); }
+      finally { activeCapture?.release(); release(); }
+      throw error;
+    }
   };
 }
 
@@ -561,6 +654,7 @@ async function targetMetaFor(
   target: MatrixTarget,
   cacheDir: string,
   clientJavaPath?: string,
+  filmable = false,
 ): Promise<TargetMeta> {
   // An `inprocess` target launches a rendered client: thread a launch context
   // (mc/loader/display, SUT mods, client-agent jar, the MC-matched client JDK) to
@@ -572,7 +666,7 @@ async function targetMetaFor(
     mc: target.mc,
     ...(target.driver && target.driver !== "auto" ? { driverPin: target.driver } : {}),
     ...(target.driver === "inprocess"
-      ? { launch: await buildLaunchContext(target, cacheDir, clientJavaPath) }
+      ? { launch: await buildLaunchContext(target, cacheDir, clientJavaPath, filmable) }
       : {}),
   };
 }
@@ -672,8 +766,8 @@ async function runOneTarget(
   const clientJavaPath =
     target.driver === "inprocess" ? await resolveClientJava(target.mc, matrix.provision ?? {}) : undefined;
   // `outDir` lets the screenshot verb persist PNGs + seed/diff baselines under it.
-  const meta = await targetMetaFor(target, expandHome(matrix.provision?.cacheDir ?? "~/.mc-test/cache"), clientJavaPath);
-  const result = await runner.runTarget(test, meta, buildProvision(matrix, target, runOpts), "Tester", outDir);
+  const meta = await targetMetaFor(target, expandHome(matrix.provision?.cacheDir ?? "~/.mc-test/cache"), clientJavaPath, runOpts.filmable);
+  const result = await runner.runTarget(test, meta, buildProvision(matrix, target, runOpts), target.clientName ?? "Tester", outDir);
   if (test.matrixCase) {
     result.matrixCase = {
       id: test.matrixCase.id,
@@ -713,6 +807,7 @@ async function runTargetGroup(
   tests: ReturnType<typeof loadSteps>[],
   outDir: string,
   runOpts: RunOpts,
+  caseOptions: CaseRunOptions = {},
 ): Promise<TestResult[]> {
   const skipped: TestResult[] = [];
   const runnable: ReturnType<typeof loadSteps>[] = [];
@@ -732,29 +827,170 @@ async function runTargetGroup(
     }
   }
   if (!runnable.length) return skipped;
-  console.log(`Running ${runnable.length} matrix case(s) against target '${target.id}' (${target.loader} ${target.mc}) in one environment boot…`);
+  console.log(`Running ${runnable.length} case(s) against target '${target.id}' (${target.loader} ${target.mc}) in one environment boot…`);
   const clientJavaPath =
     target.driver === "inprocess" ? await resolveClientJava(target.mc, matrix.provision ?? {}) : undefined;
-  const meta = await targetMetaFor(target, expandHome(matrix.provision?.cacheDir ?? "~/.mc-test/cache"), clientJavaPath);
-  const results = await runner.runTargetCases(runnable, meta, buildProvision(matrix, target, runOpts), "Tester", outDir);
+  const meta = await targetMetaFor(target, expandHome(matrix.provision?.cacheDir ?? "~/.mc-test/cache"), clientJavaPath, runOpts.filmable);
+  const results = await runner.runTargetCases(
+    runnable,
+    meta,
+    buildProvision(matrix, target, runOpts),
+    target.clientName ?? "Tester",
+    outDir,
+    caseOptions,
+  );
   for (const result of results) printResult(result);
   return [...skipped, ...results];
 }
 
-async function cmdRun(args: Args): Promise<number> {
-  const stepFiles = args._.slice(1);
-  if (stepFiles.length === 0) {
+/** A features run, checked and planned before anything boots (`mc-test run --features`, spec/50 §4.2). */
+interface FeatureRun {
+  plan: FeatureRunPlan;
+  /** By-hand expectations, for the to-do list at the end. */
+  byHand: Array<{ id: string; instruction: string }>;
+}
+
+/** A case `--agent` can't run (it boots its own environment): an honest skip, announced like any other. */
+function attachedSkip(test: ReturnType<typeof loadSteps>, target: string, message: string): TestResult {
+  return {
+    name: test.name,
+    target,
+    outcome: "skipped",
+    durationMs: 0,
+    steps: [],
+    skip: { category: "environment", reason: "ATTACHED", unmet: [], message },
+    ...(test.expectation ? { expectation: test.expectation } : {}),
+    ...(test.matrixCase
+      ? {
+          matrixCase: {
+            id: test.matrixCase.id,
+            config: test.matrixCase.config,
+            coverage: test.matrixCase.coverage,
+            environmentKey: test.matrixCase.environmentKey,
+          },
+        }
+      : {}),
+  };
+}
+
+/** Load, check and plan `--features`: a file with errors never runs (it's the source of truth). */
+async function prepareFeatureRun(args: Args): Promise<FeatureRun | number> {
+  const flag = args.flags["features"];
+  const path = resolve(flag && flag !== "true" ? flag : defaultFeaturesPath());
+  if (!existsSync(path)) {
+    console.error(`no features file at ${path} (mc-test/features.yml, or --features <path>)`);
+    return 2;
+  }
+  const loaded = loadFeatures(path);
+  const problems = await validateFeatures(loaded, { macros: listFlag(args, "macros") });
+  for (const problem of problems) (problem.severity === "error" ? console.error : console.warn)(formatProblem(problem));
+  if (problems.some((problem) => problem.severity === "error")) {
+    console.error(`\n${path} has errors — fix them first (mc-test validate-features).`);
+    return 2;
+  }
+  const { selected, proposed } = selectExpectations(loaded.file, {
+    ...(args.flags["section"] && args.flags["section"] !== "true" ? { section: args.flags["section"] } : {}),
+    ...(args.flags["expectation"] && args.flags["expectation"] !== "true" ? { expectation: args.flags["expectation"] } : {}),
+  });
+  if (!selected.length) {
     console.error(
-      "usage: mc-test run <stepfile.mctest.yml> [more.mctest.yml ...] [--target <id>|all] [--matrix mc-test.yml] [--plugin built-sut.jar] [--out dir] [--concurrency N|auto] [--keep] [--reuse] [--no-share]",
+      `nothing approved to run in ${path}${proposed ? ` — ${proposed} proposed expectation(s): only approved ones run` : ""}`,
     );
     return 2;
   }
-  const matrixPath = resolve(args.flags["matrix"] ?? "mc-test.yml");
-  if (!existsSync(matrixPath)) {
-    console.error(`matrix file not found: ${matrixPath} (pass --matrix)`);
+  const kinds = (k: string) => selected.filter((s) => s.kind === k).length;
+  console.log(
+    `Features: ${selected.length} approved expectation(s) — ${kinds("macro")} macro, ${kinds("mctest")} .mctest, ` +
+      `${kinds("hand")} by hand${proposed ? `; ${proposed} proposed not run (approve them first)` : ""}.`,
+  );
+  return {
+    plan: planFeatureRun(loaded, selected),
+    byHand: selected.flatMap((s) => ("hand" in s.expectation.how ? [{ id: s.expectation.id, instruction: s.expectation.how.hand }] : [])),
+  };
+}
+
+/** A comma-separated flag as a list (`--guide a.md,b.md`). */
+function listFlag(args: Args, name: string): string[] {
+  const v = args.flags[name];
+  return v && v !== "true" ? v.split(",").map((s) => s.trim()).filter(Boolean) : [];
+}
+
+/**
+ * `--at-bench`: a person is there. By-hand cases ask them, one at a time, in
+ * this terminal; a macro's `pause` waits for them. Without a terminal there is
+ * nobody to ask: the case stays a skip (spec/50 D6: never hang).
+ */
+function benchPrompts(): { byHand: NonNullable<CaseRunOptions["onByHand"]>; pause: (p: { caseId: string; where: string; step: { text: string } }) => Promise<boolean> } {
+  let queue: Promise<unknown> = Promise.resolve();
+  const ask = (question: string): Promise<string> => {
+    const next = queue.then(
+      () =>
+        new Promise<string>((resolveAnswer) => {
+          if (!process.stdin.isTTY) {
+            console.warn("  ⚠ --at-bench needs a terminal to ask in; treating this one as not done");
+            resolveAnswer("");
+            return;
+          }
+          const rl = createInterface({ input: process.stdin, output: process.stdout });
+          rl.question(question, (answer) => {
+            rl.close();
+            resolveAnswer(answer.trim().toLowerCase());
+          });
+        }),
+    );
+    queue = next.catch(() => undefined);
+    return next;
+  };
+  return {
+    byHand: async ({ caseId, instruction }): Promise<ByHandVerdict> => {
+      const answer = await ask(`\n✋ By hand — ${caseId}\n   ${instruction}\n   [p]assed / [f]ailed / [s]kip: `);
+      if (answer.startsWith("p")) return { status: "pass" };
+      if (answer.startsWith("f")) {
+        const note = await ask("   What happened instead? ");
+        return { status: "fail", ...(note ? { note } : {}) };
+      }
+      return { status: "skip", note: "not done at the bench" };
+    },
+    pause: async ({ caseId, where, step }) => {
+      const answer = await ask(
+        `\n⏸ ${caseId} paused at ${where}: ${step.text.replace(/^pause\s*/, "")}\n   Do it in game, then press Enter (or s to stop): `,
+      );
+      return !answer.startsWith("s");
+    },
+  };
+}
+
+/** What an attached bench agent is asked for (its live grant decides): the server agent's surface. */
+const ATTACHED_AGENT_CAPABILITIES: Capabilities = {
+  worldTruth: true,
+  pluginState: true,
+  fixtures: true,
+  fakePlayers: true,
+  chat: true,
+  benchMacros: true,
+};
+
+async function cmdRun(args: Args): Promise<number> {
+  const featureRun = args.flags["features"] !== undefined ? await prepareFeatureRun(args) : undefined;
+  if (typeof featureRun === "number") return featureRun;
+  const stepFiles = args._.slice(1);
+  if (!featureRun && stepFiles.length === 0) {
+    console.error(
+      "usage: mc-test run <stepfile.mctest.yml> [more.mctest.yml ...] [--target <id>|all] [--matrix mc-test.yml] [--plugin built-sut.jar] [--out dir] [--concurrency N|auto] [--keep] [--reuse] [--no-share]\n" +
+        "       mc-test run --features [mc-test/features.yml] [--section <s>] [--expectation <id>] [--at-bench] [--agent ws://host:port/mctp] …",
+    );
     return 2;
   }
-  const matrix = loadMatrix(matrixPath);
+  // `--agent <url>`: run against a bench server that's already up (its world, its state) instead of booting one.
+  const attachUrl = args.flags["agent"] && args.flags["agent"] !== "true" ? args.flags["agent"] : undefined;
+  const matrixPath = resolve(args.flags["matrix"] ?? "mc-test.yml");
+  if (!attachUrl && !existsSync(matrixPath)) {
+    console.error(`matrix file not found: ${matrixPath} (pass --matrix, or --agent to use a running server)`);
+    return 2;
+  }
+  const matrix: MatrixFile = attachUrl
+    ? { version: 1, targets: [{ id: args.flags["target"] && args.flags["target"] !== "true" ? args.flags["target"] : "bench", loader: "vanilla", mc: "" }] }
+    : loadMatrix(matrixPath);
 
   // Target selection: a single `--target <id>`, or the WHOLE matrix when
   // `--target all` / `--all` is given (ROADMAP §6.3 — author once, run across the
@@ -824,7 +1060,7 @@ async function cmdRun(args: Args): Promise<number> {
   // agent jar or an absent display is left to degrade into an honest skip, which is
   // the whole point of capability negotiation. `--strict-preflight` refuses to run a
   // degraded session at all; `--no-preflight` opts out.
-  if (args.flags["no-preflight"] !== "true") {
+  if (args.flags["no-preflight"] !== "true" && !attachUrl) {
     const strictPre = args.flags["strict-preflight"] === "true";
     const report = await buildPreflight({
       matrixPath,
@@ -849,12 +1085,29 @@ async function cmdRun(args: Args): Promise<number> {
     }
   }
 
-  const tests = stepFiles.map((f) => loadSteps(resolve(f)));
+  // A features run's `.mctest` expectations are test files like any other, named by their expectation.
+  const tests = [...stepFiles.map((f) => loadSteps(resolve(f))), ...(featureRun?.plan.mctest.map((m) => m.test) ?? [])];
   const outDir = resolve(args.flags["out"] ?? "mc-test-report");
   // `--events` (bare/`stdout` → stdout, `stderr`, or a file path): the NDJSON run
   // stream a live consumer animates (spec §6, docs/EVENTS.md).
   const events = openEventStream(args.flags["events"]);
-  const runner = new Runner(defaultRegistry(), events);
+  const atBench = args.flags["at-bench"] === "true";
+  const bench = atBench ? benchPrompts() : undefined;
+  let video: ReturnType<typeof videoOptionOf>;
+  try {
+    video = videoOptionOf(args.flags["video"], process.env, onPath);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    return 2;
+  }
+  const runner = new Runner(defaultRegistry(), events, {
+    ...(bench ? { onMacroPause: bench.pause } : {}),
+    ...(video ? { video } : {}),
+  });
+  const caseOptions: CaseRunOptions = {
+    ...(featureRun ? { gate: setupGate(featureRun.plan) } : {}),
+    ...(bench ? { onByHand: bench.byHand } : {}),
+  };
 
   // Env policy: CLI flags win over matrix `provision`. `--keep` retains every env for
   // inspection; `--reuse` iterates against one stable, reset-between-runs dir per
@@ -865,7 +1118,38 @@ async function cmdRun(args: Args): Promise<number> {
     keep: args.flags["keep"] === "true" || prov.keepWorkDir === true,
     reuse: args.flags["reuse"] === "true" || prov.reuse === true,
     shareRuntime: args.flags["no-share"] !== "true" && prov.shareRuntime !== false,
+    ...(video ? { filmable: true } : {}),
   };
+  // Code coverage (spec/50 §4.3): a target's `coverage: { includes, excludes? }`, or `--coverage <a.*,b.*>` for every target.
+  const coverageFlag = args.flags["coverage"];
+  if (coverageFlag === "true") {
+    console.error("--coverage needs the classes to measure, e.g. --coverage dev.mrshawn.mapfactions.*");
+    return 2;
+  }
+  const coverageTargets = targets.flatMap((t) => {
+    const includes = coverageFlag
+      ? coverageFlag.split(/[,:]/).map((s) => s.trim()).filter(Boolean)
+      : t.coverage?.includes ?? [];
+    // A target's own excludes (test code) still hold under --coverage: the classes it names are never product code.
+    const excludes = t.coverage?.excludes ?? [];
+    return includes.length ? [{ target: t, includes, excludes }] : [];
+  });
+  if (coverageTargets.length) {
+    const cacheDir = expandHome(prov.cacheDir ?? "~/.mc-test/cache");
+    const jars = await resolveJacoco(cacheDir);
+    runOpts.coverage = new Map();
+    for (const { target, includes, excludes } of coverageTargets) {
+      const javaPath = await resolveJavaForMc(target.mc, {
+        cacheDir,
+        ...(prov.jdks ? { configured: prov.jdks } : {}),
+        ...(prov.downloadJdks !== undefined ? { download: prov.downloadJdks } : {}),
+      });
+      runOpts.coverage.set(
+        target.id,
+        new TargetCoverage(target.id, join(outDir, "coverage", target.id), { includes, ...(excludes.length ? { excludes } : {}) }, jars, javaPath),
+      );
+    }
+  }
   // Startup GC: reclaim env dirs orphaned by DEAD prior runs (Windows handle-leak
   // on the success path, or keepOnFailure retention) BEFORE booting anything, so
   // `.mc-test/run/` stays bounded instead of growing every run. Skipped under
@@ -926,16 +1210,28 @@ async function cmdRun(args: Args): Promise<number> {
         : [{ target, test: applyInvariants(test) }];
     }));
   }
-  const concurrency = resolveConcurrency(args.flags["concurrency"], jobs.length);
+  // A features run: its macro and by-hand expectations are one ordered sequence per target, on one boot.
+  const sequence = featureRun?.plan.sequence ?? [];
+  if (sequence.length) {
+    declared += sequence.length * targets.length;
+    jobs = [...targets.flatMap((target) => sequence.map((test) => ({ target, test }))), ...jobs];
+  }
+  // One person can't answer two terminals' questions at once: at the bench, one boot at a time.
+  const concurrency = atBench ? 1 : resolveConcurrency(args.flags["concurrency"], jobs.length);
   if (concurrency > 1) {
     console.log(`Running ${jobs.length} (target × test) job(s) with concurrency ${concurrency}.`);
   }
   // Environment-bound dimensions choose a provisioned variant. All otherwise
   // identical cases share one boot; an unbound/ordinary test remains a singleton.
   const groups = new Map<string, { target: MatrixTarget; tests: ReturnType<typeof loadSteps>[] }>();
+  const inSequence = new Set(sequence);
   for (const [i, job] of jobs.entries()) {
     const env = job.test.matrixCase?.environmentKey;
-    const key = env === undefined ? `${job.target.id}\u0000single\u0000${i}` : `${job.target.id}\u0000${env}`;
+    const key = inSequence.has(job.test)
+      ? `${job.target.id}\u0000features`
+      : env === undefined
+        ? `${job.target.id}\u0000single\u0000${i}`
+        : `${job.target.id}\u0000${env}`;
     const group = groups.get(key);
     if (group) group.tests.push(job.test);
     else groups.set(key, { target: job.target, tests: [job.test] });
@@ -954,13 +1250,62 @@ async function cmdRun(args: Args): Promise<number> {
     ...(sha ? { sha } : {}),
   });
 
-  const groupedResults = await runMatrix(groups.size, concurrency, (i) => {
+  const groupedResults = await runMatrix(groups.size, concurrency, async (i) => {
     const group = [...groups.values()][i]!;
-    return group.tests.length === 1
+    const isSequence = group.tests.some((test) => inSequence.has(test));
+    if (attachUrl) {
+      if (!isSequence) {
+        // A test file boots its own environment; there's none to boot against a running bench server.
+        return group.tests.map((test) =>
+          attachedSkip(test, group.target.id, "an .mctest expectation needs its own boot; run it without --agent"),
+        );
+      }
+      console.log(`Running ${group.tests.length} case(s) against the bench server at ${attachUrl}…`);
+      const token = args.flags["agent-token"] ?? process.env["MCTEST_AGENT_TOKEN"];
+      const results = await runner.runTargetCases(
+        group.tests,
+        { target: group.target.id, driverPin: "server" },
+        async () => ({
+          host: "127.0.0.1",
+          port: 0,
+          agents: [{ url: attachUrl, advertised: ATTACHED_AGENT_CAPABILITIES, kind: "serverMod", ...(token ? { token } : {}) }],
+          stop: async () => {},
+        }),
+        "Tester",
+        outDir,
+        caseOptions,
+      );
+      for (const result of results) printResult(result);
+      return results;
+    }
+    return group.tests.length === 1 && !isSequence
       ? runOneTarget(runner, matrix, group.target, group.tests[0]!, outDir, runOpts).then((result) => [result])
-      : runTargetGroup(runner, matrix, group.target, group.tests, outDir, runOpts);
+      : runTargetGroup(runner, matrix, group.target, group.tests, outDir, runOpts, isSequence ? caseOptions : {});
   });
   const results = groupedResults.flat();
+
+  // Coverage: merge each target's dumps, read every case's lines against the class dumps (spec/50 §4.3).
+  const coverageReports: TargetCoverageReport[] = [];
+  for (const coverage of runOpts.coverage?.values() ?? []) {
+    if (!coverage.hasData) continue;
+    try {
+      const { target, cases } = await coverage.report(outDir);
+      coverageReports.push(target);
+      for (const result of results) {
+        if (result.target !== coverage.target) continue;
+        const lines = cases.get(caseIdOf(result.name, result.target, result.matrixCase?.id));
+        if (lines) result.coverage = lines;
+      }
+      const pct = target.lines.total ? ((100 * target.lines.covered) / target.lines.total).toFixed(1) : "0";
+      console.log(
+        `Coverage [${target.target}]: ${target.lines.covered}/${target.lines.total} lines (${pct}%)` +
+          (target.na.length ? `, ${target.na.length} mixin source(s) n/a` : "") +
+          (target.mismatches.length ? ` — ⚠ ${target.mismatches.length} class(es) did not match their execution data` : ""),
+      );
+    } catch (err) {
+      console.warn(`  ⚠ coverage report for '${coverage.target}' failed: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
+    }
+  }
 
   // One aggregated JUnit (one <testsuite> per target) + a typed results.json (spec §6:
   // commandcenter/40-testing-loop.md — the structured artifact other tooling parses
@@ -968,8 +1313,9 @@ async function cmdRun(args: Args): Promise<number> {
   const junitPath = join(outDir, "junit", "results.xml");
   writeJUnit(junitPath, results);
   const resultsJsonPath = join(outDir, "results.json");
-  const report = buildResultsReport(results, targetIds, sha, { declared, lints });
-  writeResults(resultsJsonPath, results, targetIds, sha, { declared, lints });
+  const reportOptions = { declared, lints, ...(coverageReports.length ? { coverage: coverageReports } : {}) };
+  const report = buildResultsReport(results, targetIds, sha, reportOptions);
+  writeResults(resultsJsonPath, results, targetIds, sha, reportOptions);
   // Cases decided before any session opened (preflight skip, no compatible driver,
   // a provisioning failure) never announced themselves through the runner. Emit
   // their start/end pair now so the stream accounts for EVERY case in the report.
@@ -989,6 +1335,14 @@ async function cmdRun(args: Args): Promise<number> {
   // The cross-target skip matrix: which (test × target) cells were skipped and why.
   if (results.length > 1) {
     console.log(`\n${renderSkipMatrix(results)}`);
+  }
+  // D6: by-hand expectations nobody did are counted, and listed as a to-do.
+  const handTodo = (featureRun?.byHand ?? []).filter(({ id }) =>
+    results.some((r) => r.name === id && r.outcome === "skipped" && r.skip?.reason === "BY_HAND"),
+  );
+  if (handTodo.length) {
+    console.log(`\nBy hand — ${handTodo.length} to do (run with --at-bench to go through them):`);
+    for (const { id, instruction } of handTodo) console.log(`  ☐ ${id}: ${instruction}`);
   }
   console.log(`\nJUnit:   ${junitPath}`);
   console.log(`Results: ${resultsJsonPath}`);
@@ -1066,6 +1420,304 @@ async function cmdValidate(args: Args): Promise<number> {
   );
   if (code === 1) console.error(`\nControl did not behave as claimed — see above. Report: ${join(outDir, "results.json")}`);
   return code;
+}
+
+/**
+ * `mc-test coverage export --ide <classesDir>` — the run's coverage as an `.exec`
+ * IntelliJ can show (spec/50 §4.3). IntelliJ's Run › Show Coverage Data runs
+ * JaCoCo's own analyzer over the module's compiled classes, so only bytes that
+ * ran show: a remapped (Fabric) or loader-rewritten class never matches. The
+ * runner's `RekeyExec` carries the hits onto the IDE's classes method by method.
+ */
+async function cmdCoverage(args: Args): Promise<number> {
+  const sub = args._[1];
+  const ide = args.flags["ide"];
+  if (sub !== "export" || !ide || ide === "true") {
+    console.error(
+      "usage: mc-test coverage export --ide <classesDir> [--out intellij.exec] [--report mc-test-report] [--target <id>]",
+    );
+    return 2;
+  }
+  const reportDir = resolve(args.flags["report"] ?? "mc-test-report");
+  const resultsPath = join(reportDir, "results.json");
+  if (!existsSync(resultsPath)) {
+    console.error(`no results.json in ${reportDir} — run with coverage first (a target's coverage:, or --coverage)`);
+    return 2;
+  }
+  const report = JSON.parse(readFileSync(resultsPath, "utf8")) as ResultsReport;
+  const all = report.coverage ?? [];
+  const wanted = args.flags["target"];
+  const pick = wanted ? all.find((c) => c.target === wanted) : all.length === 1 ? all[0] : undefined;
+  if (!pick) {
+    console.error(
+      all.length === 0
+        ? `${resultsPath} has no coverage — run with coverage first (a target's coverage:, or --coverage)`
+        : `pick a target with --target: ${all.map((c) => c.target).join(", ")}`,
+    );
+    return 2;
+  }
+  const classesDir = resolve(ide);
+  if (!existsSync(classesDir)) {
+    console.error(`no compiled classes at ${classesDir} (build the module first, e.g. ./gradlew classes)`);
+    return 2;
+  }
+  const out = resolve(args.flags["out"] ?? join(reportDir, "coverage", pick.target, "intellij.exec"));
+  mkdirSync(dirname(out), { recursive: true });
+  const { cliJar } = await resolveJacoco(expandHome("~/.mc-test/cache"));
+  const delimiter = process.platform === "win32" ? ";" : ":";
+  const ran = pick.classdump.map((d) => resolve(reportDir, d)).join(delimiter);
+  const env = { ...process.env };
+  delete env["JAVA_TOOL_OPTIONS"];
+  const stdout = execFileSync(
+    "java",
+    ["-cp", cliJar, jacocoResource("RekeyExec.java"), resolve(reportDir, pick.exec), ran, classesDir, out],
+    { env, encoding: "utf8" },
+  );
+  for (const line of stdout.trim().split(/\r?\n/)) console.log(`  ${line.trim()}`);
+  console.log(`\nIntelliJ: Run › Show Coverage Data… › + › ${out}`);
+  return 0;
+}
+
+/**
+ * `mc-test validate-features [features.yml]` — check a project's features file
+ * (commandcenter spec/50 §4.1): ids unique, every `how` resolves (macro calls
+ * through the agent core's own GuideCheck binder; test files load), approvals
+ * pinned and unchanged, and with `--guide` the guide's boxes ↔ expectations in
+ * both directions. Exits 1 on any error.
+ */
+async function cmdValidateFeatures(args: Args): Promise<number> {
+  const given = args._[1] ?? (args.flags["features"] && args.flags["features"] !== "true" ? args.flags["features"] : undefined);
+  const path = resolve(given ?? defaultFeaturesPath());
+  if (!existsSync(path)) {
+    console.error(`no features file at ${path} (mc-test/features.yml, or pass its path)`);
+    return 2;
+  }
+  const loaded = loadFeatures(path);
+  const problems = await validateFeatures(loaded, {
+    guides: listFlag(args, "guide"),
+    macros: listFlag(args, "macros"),
+    lang: listFlag(args, "lang"),
+  });
+  for (const problem of problems) console.log(formatProblem(problem));
+  const all = allExpectations(loaded.file ?? { features: [] });
+  const approved = all.filter(({ expectation }) => expectation?.state === "approved").length;
+  const proposed = all.filter(({ expectation }) => expectation?.state === "proposed").length;
+  const errors = problems.filter((problem) => problem.severity === "error").length;
+  console.log(
+    `${(loaded.file.features ?? []).length} feature(s), ${all.length} expectation(s) (${approved} approved, ` +
+      `${proposed} proposed): ${errors} error(s), ${problems.length - errors} warning(s)`,
+  );
+  return errors ? 1 : 0;
+}
+
+/**
+ * `mc-test watch --agent <url>` — judge every macro run on a running bench
+ * server, a `/m` typed in game included, and stream each as a case
+ * (`origin: "bench"`) on `--events` (spec/50 D7). Runs until stopped (Ctrl-C),
+ * or `--runs <n>` runs ended; reconnects when the server restarts.
+ */
+async function cmdWatch(args: Args): Promise<number> {
+  const url = args.flags["agent"];
+  if (!url || url === "true") {
+    console.error(
+      "usage: mc-test watch --agent ws://host:port/mctp [--events <stdout|stderr|file>] [--out <dir>] [--runs <n>] [--agent-token <t>] [--target <name>]",
+    );
+    return 2;
+  }
+  const events = openEventStream(args.flags["events"] ?? "stdout");
+  const outDir = args.flags["out"] && args.flags["out"] !== "true" ? resolve(args.flags["out"]) : undefined;
+  const runs = args.flags["runs"] && args.flags["runs"] !== "true" ? Number(args.flags["runs"]) : undefined;
+  if (runs !== undefined && !(runs > 0)) {
+    console.error("--runs needs a number of runs");
+    return 2;
+  }
+  const token = args.flags["agent-token"] ?? process.env["MCTEST_AGENT_TOKEN"];
+  const controller = new AbortController();
+  process.once("SIGINT", () => controller.abort());
+  process.once("SIGTERM", () => controller.abort());
+  try {
+    const results = await watchBench({
+      url,
+      ...(token ? { token } : {}),
+      ...(args.flags["target"] && args.flags["target"] !== "true" ? { target: args.flags["target"] } : {}),
+      ...(events ? { events } : {}),
+      ...(outDir ? { resultsPath: join(outDir, "results.json") } : {}),
+      ...(runs !== undefined ? { runs } : {}),
+      signal: controller.signal,
+      // The human lines go to stderr, so stdout can carry the NDJSON stream alone.
+      log: (line) => console.error(line),
+    });
+    console.error(`watched ${results.length} run(s)${outDir ? ` — ${join(outDir, "results.json")}` : ""}`);
+    return 0;
+  } catch (err) {
+    console.error(`mc-test watch: ${err instanceof Error ? err.message : String(err)}`);
+    return 2;
+  } finally {
+    events?.close();
+  }
+}
+
+/**
+ * Automated breadth-first exploration in disposable environments. The existing
+ * interactive Explore MCP command below retains its note/proposal-only role.
+ */
+async function cmdCrawl(args: Args): Promise<number> {
+  const path = args._[1];
+  if (!path) throw new Error("crawl requires an exploration profile: mc-test crawl <profile.explore.yml> --target <id>");
+  const profile = loadExplorationProfile(resolve(path));
+  if (args.flags["seed"] !== undefined) profile.seed = args.flags["seed"];
+  const matrixPath = resolve(args.flags["matrix"] ?? "mc-test.yml");
+  const matrix = loadMatrix(matrixPath);
+  const id = args.flags["target"];
+  if (!id) throw new Error("crawl requires one explicit --target <id>");
+  const target = findTarget(matrix, id);
+  if (!target) throw new Error(`Unknown target: ${id}`);
+  target.serverProps = { "level-seed": "mc-test-exploration", ...target.serverProps };
+  const extraMacros = args.flags["macros"];
+  if (extraMacros) target.macros = [...(target.macros === undefined ? [] : Array.isArray(target.macros) ? target.macros : [target.macros]), ...extraMacros.split(",").map((p) => resolve(p))];
+  const out = resolve(args.flags["out"] ?? "mc-test-report/exploration");
+  // Reuse would preserve plugin data outside world/, corrupting branch isolation.
+  if (args.flags["reuse"] === "true") throw new Error("crawl requires disposable environments; --reuse is unavailable");
+  if (args.flags["no-preflight"] !== "true") {
+    const preflight = await buildPreflight({ matrixPath, targets: [target], workDir: resolve(matrix.provision?.workDir ?? ".mc-test/run") });
+    if (blockingFailures(preflight).length) { console.error(formatReport(preflight)); return 2; }
+  }
+  const prov = matrix.provision ?? {};
+  const cache = expandHome(prov.cacheDir ?? "~/.mc-test/cache");
+  const opts: RunOpts = { keep: args.flags["keep"] === "true", reuse: false, shareRuntime: prov.shareRuntime !== false };
+  const includes = args.flags["coverage"];
+  if (includes === "true") throw new Error("--coverage needs class patterns, e.g. --coverage dev.example.*");
+  const settings = includes ? { includes: includes.split(/[,:]/).map((s) => s.trim()).filter(Boolean), excludes: target.coverage?.excludes } : target.coverage;
+  let coverage: TargetCoverage | undefined;
+  if (settings) {
+    const jars = await resolveJacoco(cache);
+    const java = await resolveJavaForMc(target.mc, { cacheDir: cache, ...(prov.jdks ? { configured: prov.jdks } : {}) });
+    coverage = new TargetCoverage(target.id, join(out, "coverage"), settings, jars, java);
+    opts.coverage = new Map([[target.id, coverage]]);
+  }
+  const clientJava = target.driver === "inprocess" ? await resolveClientJava(target.mc, prov) : undefined;
+  const meta = await targetMetaFor(target, cache, clientJava);
+  const { freezeExplorationArtifacts } = await import("./explore/Artifacts.js");
+  const artifacts = await freezeExplorationArtifacts({ target, meta, agents: resolveAgentJars(target), cacheDir: cache, directory: join(out, "artifacts") });
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.once("SIGINT", cancel);
+  process.once("SIGTERM", cancel);
+  try {
+    const report = await exploreBreadthFirst(profile, {
+      target: target.id, signal: controller.signal,
+      open: () => openPlayerExploration({ profile, registry: defaultRegistry(), meta, provision: buildProvision(matrix, target, opts) }),
+      progress: (report) => {
+        writeExplorationReport(out, report);
+        console.log(`Exploration: ${report.attempts} transitions, ${report.states} states (${report.stopReason})`);
+      },
+    });
+    report.environment = {
+      loader: target.loader, mc: target.mc, driver: target.driver,
+      artifacts,
+      serverProps: target.serverProps,
+    };
+    for (const a of artifacts) if (!existsSync(a.path) || createHash("sha256").update(readFileSync(a.path)).digest("hex") !== a.sha256) report.errors.push(`Artifact changed during exploration: ${a.path}`);
+    if (coverage?.hasData) {
+      try { attachExplorationCoverage(report, await coverage.report(out)); }
+      catch (error) { report.errors.push(`Coverage report failed: ${String(error)}`); }
+    }
+    writeExplorationReport(out, report);
+    console.log(`Exploration report: ${join(out, "exploration.html")}`);
+    return explorationExitCode(report);
+  } finally {
+    process.removeListener("SIGINT", cancel);
+    process.removeListener("SIGTERM", cancel);
+  }
+}
+
+async function cmdExplore(args: Args): Promise<number> {
+  // Provisioning prints as it goes: none of it may reach the MCP channel.
+  console.log = (...parts: unknown[]) => console.error(...parts);
+  const flag = (name: string) => (args.flags[name] && args.flags[name] !== "true" ? args.flags[name] : undefined);
+  const featuresPath = resolve(flag("features") ?? defaultFeaturesPath());
+  if (!existsSync(featuresPath)) {
+    console.error(`no features file at ${featuresPath} (mc-test/features.yml, or --features <path>)`);
+    return 2;
+  }
+  const loaded = loadFeatures(featuresPath);
+  const section = flag("section");
+  const attachUrl = flag("agent");
+  const token = flag("agent-token") ?? process.env["MCTEST_AGENT_TOKEN"];
+  let scratchDir = flag("scratch") ? resolve(flag("scratch")!) : undefined;
+  let stop: (() => Promise<void>) | undefined;
+
+  const connect = async (url: string, auth?: string): Promise<Session> => {
+    const client = new MctpClient();
+    await client.connect(url, 10_000);
+    const session = new Session(client);
+    await session.create({
+      protocolVersion: PROTOCOL_VERSION,
+      requiredCapabilities: ["benchMacros", "fakePlayers"],
+      ...(auth ? { auth: { token: auth } } : {}),
+    });
+    return session;
+  };
+
+  let bench: Promise<Session>;
+  if (attachUrl) {
+    bench = connect(attachUrl, token);
+  } else {
+    const matrixPath = resolve(flag("matrix") ?? join(dirname(featuresPath), "mc-test.yml"));
+    if (!existsSync(matrixPath)) {
+      console.error(`matrix file not found: ${matrixPath} (--matrix and --target boot a bench; --agent uses one that's up)`);
+      return 2;
+    }
+    const matrix = loadMatrix(matrixPath);
+    const targetId = flag("target") ?? matrix.targets[0]?.id;
+    const target = targetId ? findTarget(matrix, targetId) : undefined;
+    if (!target) {
+      console.error(`target '${targetId ?? ""}' not found in ${matrixPath}`);
+      return 2;
+    }
+    const scratch = mkdtempSync(join(tmpdir(), "mctest-explore-"));
+    scratchDir = scratch;
+    const folders = target.macros === undefined ? [] : [target.macros].flat();
+    const withScratch: MatrixTarget = { ...target, macros: [...folders, scratch] };
+    bench = (async () => {
+      console.error(`booting ${target.id} for Explore…`);
+      const handle = await buildProvision(matrix, withScratch, { keep: false, reuse: false, shareRuntime: true })();
+      stop = () => handle.stop();
+      const conn = handle.agents?.[0];
+      if (!conn) throw new Error(`${target.id} booted without an agent: nothing to explore with`);
+      const session = await connect(conn.url);
+      // The world the explored checks expect: the file's own setup, then the section's features' setup.
+      const steps = [
+        ...(loaded.file.run?.setup ?? []),
+        ...loaded.file.features.filter((f) => featureInSection(f, section)).flatMap((f) => f.setup ?? []),
+      ];
+      for (const step of steps) {
+        const req = { name: step.macro, ...(step.args ? { args: step.args } : {}), ...(step.as ? { as: step.as } : {}) };
+        try {
+          const run = await runJudgedMacro(session, req, { timeoutMs: step.timeoutMs ?? 120_000 });
+          console.error(`setup ${run.title}: ${run.verdict} — ${run.reason}`);
+        } catch (err) {
+          console.error(`setup ${step.macro}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      console.error(`bench ${target.id} is up${section ? ` for §${section}` : ""}`);
+      return session;
+    })();
+    bench.catch((err: unknown) => console.error(`bench: ${err instanceof Error ? err.message : String(err)}`));
+  }
+
+  const tools = exploreTools({
+    session: () => bench,
+    featuresPath,
+    root: loaded.root,
+    macroFolders: macroFolders(loaded),
+    ...(scratchDir ? { scratchDir } : {}),
+    log: (line) => console.error(line),
+  });
+  await serveMcp(tools, { name: "mc-test-explore", version: "1", instructions: EXPLORE_INSTRUCTIONS }, process.stdin, process.stdout);
+  await stop?.().catch(() => {});
+  if (!attachUrl && scratchDir) rmSync(scratchDir, { recursive: true, force: true });
+  return 0;
 }
 
 function cmdList(args: Args): number {
@@ -1534,7 +2186,31 @@ commands:
         [--no-share]                    don't share libraries/cache/versions across runs
         [--no-preflight]                skip the pre-session dependency check
         [--strict-preflight]            refuse to run a degraded session (any unmet dep)
-        [--events <stdout|stderr|file>] NDJSON run events for a live consumer
+        [--events <stdout|stderr|file>[,…]] NDJSON run events for a live consumer (several sinks: each gets every line)
+        [--coverage <a.*,b.*>]          JaCoCo coverage per case of these classes (or a target's coverage:)
+        [--video [fps]]                 film each rendered-client case off its private Xvfb (Linux;
+                                        default 4 fps) into <artifacts>/video/ — MP4 when ffmpeg is
+                                        on PATH or MC_TEST_FFMPEG names one, else frames + frames.ffconcat
+  run --features [mc-test/features.yml] run a project's APPROVED expectations, in order, on one boot per
+                                        target: check macros judged by the runner, by-hand ones listed
+        [--section <s>] [--expectation <id>]   only one section / feature / expectation
+        [--at-bench]                    a person is there: by-hand steps and macro pauses ask them
+        [--agent ws://host:port/mctp]   use a bench server that's already running (its world as it is)
+        [--agent-token <t>]             its handshake token (else MCTEST_AGENT_TOKEN)
+  watch --agent ws://host:port/mctp     judge every macro run on a running bench server — a /m typed in
+                                        game included — as it happens; each run is a case (origin: bench)
+        [--events <stdout|stderr|file>] [--out <dir>] [--runs <n>] [--agent-token <t>] [--target <name>]
+  crawl <profile.explore.yml> --target <id> [--matrix mc-test.yml] [--out dir]
+           [--coverage <class-patterns>] [--seed <seed>] [--macros <folders>]
+           breadth-first player exploration; evidence, replay profiles, guide and optional server code coverage
+
+  explore [--features mc-test/features.yml] [--section <s>]   a bench server as MCP tools on stdio, for an
+                                        Explore session: run macros (judged), drive actors, read what players
+                                        are told and what menus show, propose expectations (never anything else)
+        (--matrix mc-test/mc-test.yml --target <id> | --agent ws://host:port/mctp [--agent-token <t>] [--scratch <dir>])
+  validate-features [features.yml]      check a features file: ids, how (macros via GuideCheck, test files),
+        [--guide <md>[,<md>]]           approval pins; with --guide, boxes ↔ expectations both ways
+        [--macros <dir>] [--lang <en_us.json>]
   validate <check.mctest.yml> [more...] run TODAY's check against ANOTHER COMMIT's code —
         --against-commit <sha>          the lab controls (docs/AUTHORING.md, spec §5)
         [--expect-fail]                 negative control: it MUST go red (default: must be green)
@@ -1547,6 +2223,8 @@ commands:
                                         Exits non-zero per unmet dependency, with a fix.
         [--matrix mc-test.yml] [--target <id>|<id,id,...>] [--strict]
   clean                                 reclaim .mc-test/run env dirs [--all] [--runtime] [--dry-run]
+  coverage export --ide <classesDir>    write the run's coverage as an .exec IntelliJ shows
+        [--out intellij.exec] [--report mc-test-report] [--target <id>]
   init                                  scaffold mc-test.yml + a sample test [--dir <dir>]
   init-ci                               scaffold a GitHub Actions workflow that runs your
                                         tests + publishes report.html [--dir <dir>]
@@ -1596,6 +2274,21 @@ async function main(): Promise<void> {
         break;
       case "clean":
         code = cmdClean(args);
+        break;
+      case "coverage":
+        code = await cmdCoverage(args);
+        break;
+      case "validate-features":
+        code = await cmdValidateFeatures(args);
+        break;
+      case "watch":
+        code = await cmdWatch(args);
+        break;
+      case "explore":
+        code = await cmdExplore(args);
+        break;
+      case "crawl":
+        code = await cmdCrawl(args);
         break;
       default:
         console.error(`mc-test: unknown command '${command}'\n`);

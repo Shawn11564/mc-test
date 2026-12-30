@@ -49,6 +49,10 @@ export interface ServerProvisionOptions {
   expectModIds?: string[];
   /** Share heavy regenerables across runs of the same build (item D; Paper + Fabric/Quilt/vanilla). */
   shareRuntime?: boolean;
+  /** Extra JVM options for the server (a target's `jvmArgs`, the coverage agent). */
+  jvmArgs?: string[];
+  /** Extra environment for the server process (e.g. `MCTEST_MACROS`). */
+  env?: Record<string, string>;
 }
 
 /**
@@ -85,6 +89,8 @@ export function provisionServer(opts: ServerProvisionOptions): Promise<Provision
       ...(opts.bootTimeoutMs !== undefined ? { bootTimeoutMs: opts.bootTimeoutMs } : {}),
       ...(opts.onLog ? { onLog: opts.onLog } : {}),
       ...(opts.shareRuntime !== undefined ? { shareRuntime: opts.shareRuntime } : {}),
+      ...(opts.jvmArgs?.length ? { jvmArgs: opts.jvmArgs } : {}),
+      ...(opts.env ? { env: opts.env } : {}),
     });
   }
   return provisionModded({
@@ -109,5 +115,7 @@ export function provisionServer(opts: ServerProvisionOptions): Promise<Provision
     ...(opts.onLog ? { onLog: opts.onLog } : {}),
     ...(opts.expectModIds ? { expectModIds: opts.expectModIds } : {}),
     ...(opts.shareRuntime !== undefined ? { shareRuntime: opts.shareRuntime } : {}),
+    ...(opts.jvmArgs?.length ? { jvmArgs: opts.jvmArgs } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
   });
 }

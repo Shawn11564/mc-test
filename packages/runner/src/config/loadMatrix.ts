@@ -47,6 +47,8 @@ const KNOWN_TARGET_KEYS = [
   "mods",
   "clientMods",
   "display",
+  "clientName",
+  "windowSize",
   "agents",
   "agentSources",
   "expectMods",
@@ -55,6 +57,9 @@ const KNOWN_TARGET_KEYS = [
   "ops",
   "timeoutSec",
   "online-mode",
+  "jvmArgs",
+  "coverage",
+  "macros",
 ];
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -108,6 +113,7 @@ function checkTarget(t: unknown, path: string, warnings: string[]): void {
     }
   }
   checkWorld(t["world"], `${path}.world`, warnings);
+  checkKeys(t["coverage"], ["includes", "excludes"], `${path}.coverage`, warnings);
 }
 
 /** Collect `dotted.path` warnings for every key in `doc` unknown to the real `mc-test.yml` schema. */

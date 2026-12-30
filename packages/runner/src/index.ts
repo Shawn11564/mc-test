@@ -6,7 +6,30 @@
  */
 export { test, FluentTest } from "./authoring/fluent.js";
 export { Runner } from "./engine/Runner.js";
-export type { ProvisionHandle, TargetMeta, AgentConn } from "./engine/Runner.js";
+export type { ProvisionHandle, TargetMeta, AgentConn, RunnerOptions, CaseRunOptions, ByHandVerdict } from "./engine/Runner.js";
+export {
+  judgeCheck,
+  toldSatisfies,
+  normalizeToldText,
+  capturesOf,
+  describeExpected,
+  describeActual,
+  type CheckVerdict,
+} from "./engine/MacroJudge.js";
+export { watchBench, watchedResult, type WatchOptions } from "./watch/Watch.js";
+export {
+  MacroRunFollower,
+  runJudgedMacro,
+  parseMacroShorthand,
+  describeMacroRequest,
+  MacroStartError,
+  type MacroRequest,
+  type JudgedMacroRun,
+  type JudgedMacroStep,
+  type MacroRunHooks,
+  type MacroRunOptions,
+  type MacroStepVerdict,
+} from "./engine/BenchMacros.js";
 export { SessionGroup, type ConnDef } from "./engine/SessionGroup.js";
 export {
   DriverRegistry,
@@ -35,6 +58,8 @@ export type { Capabilities, RequiredCapabilities, CapabilityKey } from "@mc-test
 export {
   executeStep,
   VERB_CAPABILITY,
+  StepFailure,
+  StepSkip,
   singleSessionRouter,
   type ExecContext,
   type SessionRouter,
@@ -52,6 +77,37 @@ export {
   type TruthItem,
 } from "./engine/TruthMatch.js";
 export { loadSteps, parseStepDocument } from "./config/loadSteps.js";
+export {
+  loadFeatures,
+  validateFeatures,
+  selectExpectations,
+  expectationHash,
+  allExpectations,
+  featuresRoot,
+  defaultFeaturesPath,
+  findAgentCoreJar,
+  guideProblems,
+  toldInLang,
+  formatProblem,
+  macroFolders,
+  type FeatureProblem,
+  type LoadedFeatures,
+  type SelectedExpectation,
+  type ExpectationFilter,
+  type ValidateOptions as FeatureValidateOptions,
+} from "./features/Features.js";
+export { planFeatureRun, setupGate, type FeatureRunPlan } from "./features/RunFeatures.js";
+export {
+  TargetCoverage,
+  CoverageCapture,
+  resolveJacoco,
+  jacocoResource,
+  execNameOf,
+  JACOCO_VERSION,
+  type CaseCoverage,
+  type TargetCoverageReport,
+  type CoverageSettings,
+} from "./coverage/Coverage.js";
 export {
   expandMatrix,
   declaredCaseCount,
@@ -83,12 +139,13 @@ export {
 } from "./engine/Invariants.js";
 export { loadMatrix, parseMatrix, findTarget, resolveWorld, collectUnknownKeys } from "./config/loadMatrix.js";
 export { renderJUnit, writeJUnit } from "./report/JUnitReporter.js";
-export { buildResultsReport, toResultCase, writeResults } from "./report/ResultsReporter.js";
+export { buildResultsReport, toResultCase, writeResults, resultStepsOf } from "./report/ResultsReporter.js";
 export type {
   ResultsReport,
   ResultsReportOptions,
   ResultCase,
   ResultLint,
+  ResultStep,
   CaseStatus,
 } from "./report/ResultsReporter.js";
 export {
@@ -103,10 +160,14 @@ export {
   openEventStream,
   parseEventLine,
   replayEvents,
+  caseFieldsOf,
   type McTestEvent,
   type McTestEventType,
   type EventSummary,
   type EventDeclaredCase,
+  type EventStepFields,
+  type EventCheckFields,
+  type EventCaseFields,
   type ReplayedRun,
 } from "./report/EventStream.js";
 export {
@@ -167,6 +228,12 @@ export {
 export { parseLoadedMods, modLoadResult, type ModLoad } from "./provision/serverCommon.js";
 export { resolveModrinth, type ModrinthRef } from "./provision/modrinth.js";
 export type { NormalizedTest, NormalizedStep } from "./model/Step.js";
+export { loadExplorationProfile, validateExplorationProfile, expandActions } from "./explore/Profile.js";
+export type { ExplorationProfile, ExplorationAction, ExplorationStep } from "./explore/Profile.js";
+export { exploreBreadthFirst, attachExplorationCoverage, stateId } from "./explore/BreadthFirst.js";
+export type { ExplorationRuntime, ExplorationSnapshot, ExplorationReport, ExplorationEdge, ActionOutcome } from "./explore/BreadthFirst.js";
+export { openPlayerExploration } from "./explore/PlayerRuntime.js";
+export { writeExplorationReport, explorationExitCode } from "./explore/ExplorationReporter.js";
 export type { MatrixFile, MatrixTarget, WorldDef, Source, ProvisionPolicy } from "./model/Target.js";
 export type {
   TestResult,
@@ -176,4 +243,7 @@ export type {
   Outcome,
   BaselineDiffInfo,
   InvariantVerdict,
+  MacroSubStep,
+  MacroRunRecord,
+  ExpectationRef,
 } from "./model/result.js";

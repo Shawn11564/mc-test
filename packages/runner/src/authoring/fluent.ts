@@ -189,6 +189,13 @@ export class FluentTest {
   act(args: { name?: string; handle?: string; verb: ActVerb; args?: Record<string, unknown>; timeoutMs?: number }): this {
     return this.push("act", args, { fakePlayers: true });
   }
+  /**
+   * Run one of the project's saved macros on the server agent; the runner judges
+   * every check (docs/MACROS.md §9). `"member.leader-only Bob"` is what follows `/m`.
+   */
+  macro(args: string | { name: string; args?: string; as?: string; timeoutMs?: number }): this {
+    return this.push("macro", args, { benchMacros: true });
+  }
 
   /** Materialize the normalized test (the engine's input). */
   build(): NormalizedTest {

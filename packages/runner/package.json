@@ -15,7 +15,7 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist", "README.md"],
+  "files": ["dist", "resources", "schema", "README.md"],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
@@ -23,10 +23,12 @@
     "mc-test": "node ./dist/cli.js"
   },
   "dependencies": {
+    "@mc-test/port-lease": "0.1.0",
     "@mc-test/driver-headless": "0.1.0",
     "@mc-test/driver-inprocess": "0.1.0",
     "@mc-test/driver-pixel": "0.1.0",
     "@mc-test/protocol": "0.1.0",
+    "@sinclair/typebox": "^0.34.9",
     "ws": "^8.18.0",
     "yaml": "^2.6.1"
   },

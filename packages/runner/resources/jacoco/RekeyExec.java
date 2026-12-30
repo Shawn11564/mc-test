@@ -23,7 +23,7 @@ import org.jacoco.cli.internal.core.tools.ExecFileLoader;
 
 /**
  * Re-keys a JaCoCo .exec to the classes an IDE compiled, so IntelliJ's Run › Show Coverage Data can show it
- * (coverage spike, tests/e2e/run-coverage.mjs). JaCoCo — and IntelliJ, which runs JaCoCo's own Analyzer over the
+ * ({@code mc-test coverage export --ide}, commandcenter spec/50 §4.3; checked by tests/e2e/run-coverage.mjs). JaCoCo — and IntelliJ, which runs JaCoCo's own Analyzer over the
  * module's output folders — only applies hits to a class whose bytes have the exact checksum that ran. On NeoForge
  * that is already true; on Fabric the deployed jar is remapped (every class re-serialized) and the loader strips
  * client-only members on a server, so no class matches.
@@ -35,7 +35,8 @@ import org.jacoco.cli.internal.core.tools.ExecFileLoader;
  * for overrides of Minecraft methods that remapping renamed, by shape and probe count in file order.
  *
  * <pre>java -cp org.jacoco.cli-0.8.12-nodeps.jar RekeyExec.java in.exec ranClassesDir ideClassesDir out.exec</pre>
- * {@code ranClassesDir} holds the bytes that ran: the agent's {@code classdumpdir}.
+ * {@code ranClassesDir} holds the bytes that ran: the agent's {@code classdumpdir}, or several of them (one per server
+ * boot) joined with the platform's path separator.
  */
 public final class RekeyExec {
 
@@ -54,8 +55,10 @@ public final class RekeyExec {
         ExecFileLoader loader = new ExecFileLoader();
         loader.load(Path.of(args[0]).toFile());
         Map<Long, byte[]> ranById = new HashMap<>();
-        for (byte[] b : classFiles(Path.of(args[1]))) {
-            ranById.put(CRC64.classId(b), b);
+        for (String dir : args[1].split(java.io.File.pathSeparator)) {
+            for (byte[] b : classFiles(Path.of(dir))) {
+                ranById.put(CRC64.classId(b), b);
+            }
         }
         Map<String, byte[]> ideByName = new HashMap<>();
         for (byte[] b : classFiles(Path.of(args[2]))) {

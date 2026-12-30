@@ -13,9 +13,10 @@ import {
   type DriverLaunchContext,
 } from "../drivers/DriverRegistry.js";
 import type { NormalizedTest } from "../model/Step.js";
-import type { Outcome, StepResult, TestResult, SkipInfo } from "../model/result.js";
+import type { MacroRunRecord, MacroSubStep, Outcome, StepResult, TestResult, SkipInfo } from "../model/result.js";
 import { SessionGroup, type ConnDef } from "./SessionGroup.js";
-import { executeStep, VERB_CAPABILITY, type ExecContext } from "./StepExecutor.js";
+import { executeStep, macroRequestOf, StepFailure, StepSkip, VERB_CAPABILITY, type ExecContext } from "./StepExecutor.js";
+import { describeMacroRequest, type JudgedMacroRun, type JudgedMacroStep, type MacroRunHooks } from "./BenchMacros.js";
 import { advertisedKeys, requiredKeys, stepCapMatch } from "./CapabilityMatch.js";
 import { tryCaptureOnFailure, type ScreenshotArtifact } from "../report/screenshots.js";
 import { artifactDirFor, baselineDirFor } from "../report/Artifacts.js";
@@ -36,6 +37,11 @@ export interface ProvisionHandle {
   agents?: AgentConn[];
   /** Boot-log mod-load detection for a modded-server target (F5), surfaced on the result. */
   modLoad?: ModLoad;
+  /**
+   * Code coverage on this boot (spec/50 §4.3): the Runner calls `afterCase` at
+   * every case boundary, so each case's hits land in their own `.exec`.
+   */
+  coverage?: { afterCase: (caseId: string) => Promise<void> };
   stop: () => Promise<void>;
   /**
    * Optional post-run cleanup of the instance working dir (F1 hardening). Called
@@ -75,9 +81,96 @@ export interface AgentConn {
   advertised: Capabilities;
   /** `agent.kind`, e.g. `"serverPlugin"` (informational; routing is by caps). */
   kind?: string;
+  /** Handshake token, for an agent configured with one (`mc-test run --features --agent`). */
+  token?: string;
 }
 
 const errMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Options that change how a run is attended, not what it judges. */
+export interface RunnerOptions {
+  /**
+   * `--at-bench`: a person is at the bench. A macro's `pause` step (a step only
+   * a person can do) waits for them instead of stopping the run: resolve `true`
+   * when they did it, `false` to stop. Absent → every run is unattended and a
+   * pause ends the case as a skip that needs a person (spec/50 D6: never hang).
+   */
+  onMacroPause?: (pause: { caseId: string; step: JudgedMacroStep; where: string }) => Promise<boolean>;
+  /**
+   * `--video [fps]`: film every case a filmable driver runs (a rendered client on a
+   * managed Xvfb, commandcenter spec/53). Frames, `frames.json` and
+   * `frames.ffconcat` land in the case's artifacts under `video/`, and
+   * `video/video.mp4` too when `ffmpeg` (a path, or a name on PATH) encodes it.
+   * Recording never changes a verdict: a case that can't be filmed just has no video.
+   */
+  video?: { fps: number; ffmpeg?: string };
+}
+
+/** What `startCaseRecording` hands back: stop it after the case, and it adds the video to the evidence. */
+interface CaseRecording {
+  finish: (result: TestResult) => Promise<void>;
+}
+
+/** A person's verdict on a by-hand case (`--at-bench`). */
+export type ByHandVerdict = { status: "pass" | "fail" | "skip"; note?: string };
+
+/** How a sequence of cases on one boot is run (`runTargetCases`). */
+export interface CaseRunOptions {
+  /**
+   * Decide, just before a case runs, that it must not — e.g. its feature's setup
+   * failed earlier in this sequence. The case is reported skipped with this reason.
+   */
+  gate?: (test: NormalizedTest, done: TestResult[]) => SkipInfo | undefined;
+  /**
+   * A person at the bench (`--at-bench`), asked about each by-hand case in turn.
+   * Absent → by-hand cases are skips that list what to do (spec/50 D6).
+   */
+  onByHand?: (byHand: { caseId: string; test: NormalizedTest; instruction: string }) => Promise<ByHandVerdict>;
+}
+
+/** A macro step as the report keeps it. */
+function subStepOf(stepIndex: number, step: JudgedMacroStep): MacroSubStep {
+  return {
+    label: `${stepIndex}.${step.seq}:${step.kind}`,
+    seq: step.seq,
+    depth: step.depth,
+    kind: step.kind,
+    text: step.text,
+    where: step.where,
+    status: step.status ?? "skip",
+    ...(step.agentStatus ? { agentStatus: step.agentStatus } : {}),
+    ...(step.detail ? { detail: step.detail } : {}),
+    ...(step.expected ? { expected: step.expected } : {}),
+    ...(step.actual ? { actual: step.actual } : {}),
+    ...(step.check
+      ? {
+          who: step.check.who,
+          told: step.check.told,
+          windowMs: step.check.windowMs,
+          closedBy: step.check.closedBy,
+          hint: step.check.hint,
+        }
+      : {}),
+    durationMs: (step.endedAt ?? Date.now()) - step.startedAt,
+    startedAt: new Date(step.startedAt).toISOString(),
+    ...(step.endedAt ? { finishedAt: new Date(step.endedAt).toISOString() } : {}),
+  };
+}
+
+function macroRecordOf(stepIndex: number, run: JudgedMacroRun): MacroRunRecord {
+  return {
+    runId: run.runId,
+    macro: run.macro,
+    title: run.title,
+    who: run.who,
+    end: run.end,
+    verdict: run.verdict,
+    reason: run.reason,
+    checks: run.checks,
+    hintDisagreements: run.hintDisagreements,
+    steps: run.steps.map((step) => subStepOf(stepIndex, step)),
+  };
+}
 
 function renderSystemOut(steps: StepResult[]): string {
   return steps
@@ -103,7 +196,177 @@ export class Runner {
   constructor(
     private readonly registry: DriverRegistry,
     private readonly events?: EventStream,
+    private readonly options: RunnerOptions = {},
   ) {}
+
+  /**
+   * Start filming a case when `--video` asked for it and the driver can be filmed.
+   * Undefined when either isn't so (the case runs exactly as without `--video`).
+   */
+  private async startCaseRecording(
+    driver: Awaited<ReturnType<DriverDescriptor["create"]>>,
+    artifactsDir: string | undefined,
+  ): Promise<CaseRecording | undefined> {
+    const video = this.options.video;
+    const source = driver.framebuffer?.();
+    if (!video || !source || !artifactsDir) return undefined;
+    const { FrameRecorder, encodeRecording } = await import("@mc-test/driver-inprocess");
+    const { join } = await import("node:path");
+    const recorder = new FrameRecorder({ source, dir: join(artifactsDir, "video"), fps: video.fps });
+    recorder.start();
+    return {
+      finish: async (result) => {
+        const recording = recorder.stop();
+        const encoded = video.ffmpeg ? await encodeRecording(recording, video.ffmpeg) : null;
+        const evidence = encoded ?? join(recording.dir, "frames.json");
+        result.artifacts = [...(result.artifacts ?? []), evidence];
+        result.notes = [
+          ...(result.notes ?? []),
+          `video: ${recording.frames.length} frame(s) over ${((recording.stoppedAt - recording.startedAt) / 1000).toFixed(1)}s at ${recording.fps} fps` +
+            (encoded ? ` → ${encoded}` : " (frames only: no ffmpeg here — encode frames.ffconcat elsewhere)") +
+            (recording.misses ? `; ${recording.misses} unreadable sample(s)` : ""),
+        ];
+      },
+    };
+  }
+
+  /**
+   * The live hooks of one `macro` step: each macro step streams as it starts and
+   * ends (`<i>.<seq>:<kind>` under `<i>:macro`), and a pause asks the person at
+   * the bench when there is one.
+   */
+  private macroHooksFor(caseId: string, stepIndex: number, parent: string): MacroRunHooks {
+    const label = (step: JudgedMacroStep) => `${stepIndex}.${step.seq}:${step.kind}`;
+    const onMacroPause = this.options.onMacroPause;
+    return {
+      onStepStart: (step) => {
+        this.events?.stepStart(caseId, label(step), {
+          parent,
+          depth: step.depth,
+          kind: step.kind,
+          text: step.text,
+          where: step.where,
+        });
+      },
+      onStepEnd: (step) => {
+        const status = step.status ?? "skip";
+        this.events?.stepEnd(caseId, label(step), status, (step.endedAt ?? Date.now()) - step.startedAt, {
+          parent,
+          ...(step.detail ? { detail: step.detail } : {}),
+          ...(step.agentStatus ? { agentStatus: step.agentStatus } : {}),
+          ...(step.check
+            ? {
+                expected: step.expected,
+                actual: step.actual,
+                who: step.check.who,
+                told: step.check.told,
+                windowMs: step.check.windowMs,
+                closedBy: step.check.closedBy,
+                hint: step.check.hint,
+              }
+            : {}),
+          ...(status === "skip" && step.detail ? { skipReason: step.detail } : {}),
+        });
+      },
+      ...(onMacroPause ? { onPause: (step) => onMacroPause({ caseId, step, where: step.where }) } : {}),
+    };
+  }
+
+  /**
+   * A by-hand case: nothing runs on the server. With a person at the bench it is
+   * their verdict (judged by a person, and said so in the report); without one it
+   * is a skip that carries the instruction, so the run lists it as a to-do.
+   */
+  async runManual(test: NormalizedTest, meta: TargetMeta, options: CaseRunOptions = {}): Promise<TestResult> {
+    const start = Date.now();
+    const caseId = caseIdOf(test.name, meta.target, test.matrixCase?.id);
+    const instruction = test.manual?.instruction ?? "";
+    this.events?.caseStart(
+      caseId,
+      caseConfigOf(meta, test.matrixCase?.config),
+      test.expectation
+        ? {
+            expectation: test.expectation.id,
+            feature: test.expectation.feature,
+            ...(test.expectation.section ? { section: test.expectation.section } : {}),
+            how: test.expectation.how,
+          }
+        : {},
+    );
+    this.events?.stepStart(caseId, "0:hand", { kind: "hand", text: instruction });
+    const verdict: ByHandVerdict = options.onByHand
+      ? await options.onByHand({ caseId, test, instruction }).catch((): ByHandVerdict => ({ status: "skip", note: "nobody answered" }))
+      : { status: "skip" };
+    const ms = Date.now() - start;
+    const asked = options.onByHand !== undefined && verdict.status !== "skip";
+    const skip: SkipInfo | undefined =
+      verdict.status === "skip"
+        ? {
+            category: "manual",
+            reason: "BY_HAND",
+            unmet: [],
+            message: `by hand: ${instruction}${verdict.note ? ` (${verdict.note})` : ""}`,
+          }
+        : undefined;
+    this.events?.stepEnd(caseId, "0:hand", verdict.status, ms, {
+      ...(verdict.note ? { detail: verdict.note } : {}),
+      ...(skip ? { skipReason: skip.message } : {}),
+    });
+    const result: TestResult = {
+      name: test.name,
+      target: meta.target,
+      ...(meta.loader ? { loader: meta.loader } : {}),
+      ...(meta.mc ? { mc: meta.mc } : {}),
+      outcome: verdict.status === "pass" ? "passed" : verdict.status === "fail" ? "failed" : "skipped",
+      durationMs: ms,
+      steps: [
+        {
+          index: 0,
+          verb: "hand",
+          outcome: verdict.status === "pass" ? "passed" : verdict.status === "fail" ? "failed" : "skipped",
+          durationMs: ms,
+          detail: instruction,
+          ...(skip ? { skip } : {}),
+          ...(verdict.status === "fail" ? { error: { message: verdict.note ?? "a person at the bench said it failed" } } : {}),
+        },
+      ],
+      ...(skip ? { skip } : {}),
+      ...(verdict.status === "fail"
+        ? { failure: { message: `by hand: ${verdict.note ?? "a person at the bench said it failed"}`, type: "BY_HAND_FAILED" } }
+        : {}),
+      ...(test.expectation ? { expectation: { ...test.expectation, ...(asked ? { judgedBy: "person" as const } : {}) } } : {}),
+      ...(test.matrixCase
+        ? {
+            matrixCase: {
+              id: test.matrixCase.id,
+              config: test.matrixCase.config,
+              coverage: test.matrixCase.coverage,
+              environmentKey: test.matrixCase.environmentKey,
+            },
+          }
+        : {}),
+    };
+    this.events?.caseEnd(toResultCase(result));
+    return result;
+  }
+
+  /** A case a gate stopped before it ran: announced and closed, never silently dropped. */
+  private gatedResult(test: NormalizedTest, meta: TargetMeta, skip: SkipInfo): TestResult {
+    const result: TestResult = {
+      name: test.name,
+      target: meta.target,
+      ...(meta.loader ? { loader: meta.loader } : {}),
+      ...(meta.mc ? { mc: meta.mc } : {}),
+      outcome: "skipped",
+      durationMs: 0,
+      steps: [],
+      skip,
+      ...(test.expectation ? { expectation: test.expectation } : {}),
+    };
+    const row = toResultCase(result);
+    this.events?.ensureAnnounced(row);
+    return result;
+  }
 
   /** Choose a driver for a test, or explain the skip. */
   selectDriver(
@@ -145,6 +408,14 @@ export class Runner {
     this.events?.caseStart(
       caseId,
       caseConfigOf({ ...meta, driver: descriptor.id }, test.matrixCase?.config),
+      test.expectation
+        ? {
+            expectation: test.expectation.id,
+            feature: test.expectation.feature,
+            ...(test.expectation.section ? { section: test.expectation.section } : {}),
+            how: test.expectation.how,
+          }
+        : {},
     );
     const steps: StepResult[] = [];
     const group = new SessionGroup();
@@ -155,6 +426,8 @@ export class Runner {
     // invariant step, carrying what it demanded and what the world answered.
     const invariantReads: Array<{ ref: string; expected: string; actual: string; exception?: string }> = [];
     const unevaluated: string[] = [];
+    // Every judged macro check, for the case's expected/actual (like an invariant's branches).
+    const macroChecks: Array<{ expected: string; actual: string }> = [];
     // Artifact paths produced during the run (step screenshots + on-failure
     // captures), surfaced on the result so the reporter/bundle pick them up.
     const testArtifacts: string[] = [];
@@ -196,6 +469,7 @@ export class Runner {
       advertised: agent.advertised,
       role,
       ...(role === "driver" ? withConstraints : {}),
+      ...(agent.token ? { token: agent.token } : {}),
     });
 
     // The cost-1 `server` driver has no endpoint of its own: the FIRST co-selected
@@ -258,7 +532,13 @@ export class Runner {
           // `<index>:<verb>` — the same spelling `results.json` uses for
           // `failed_step`, and unique within a case (the stream's step key).
           const stepLabel = `${step.index}:${step.verb}`;
-          this.events?.stepStart(caseId, stepLabel);
+          const startedAt = new Date(sStart).toISOString();
+          // A macro step names its macro as it starts, so a live view can say what's running before it ends.
+          this.events?.stepStart(
+            caseId,
+            stepLabel,
+            step.verb === "macro" ? { kind: "macro", text: describeMacroRequest(macroRequestOf(step.args)) } : {},
+          );
           const match = stepCapMatch(step.requires ?? {}, VERB_CAPABILITY[step.verb], union);
           if (!match.ok) {
             const message = `step '${step.verb}' requires {${match.unmet.join(", ")}} not advertised by driver '${descriptor.id}' or any co-selected agent`;
@@ -279,7 +559,26 @@ export class Runner {
             continue;
           }
           const stepArtifacts: ScreenshotArtifact[] = [];
-          const stepExec: ExecContext = { ...exec, serverTruthOnly, onArtifact: (a) => stepArtifacts.push(a) };
+          let macroRun: JudgedMacroRun | undefined;
+          const stepExec: ExecContext = {
+            ...exec,
+            serverTruthOnly,
+            onArtifact: (a) => stepArtifacts.push(a),
+            ...(step.verb === "macro"
+              ? {
+                  macroHooks: this.macroHooksFor(caseId, step.index, stepLabel),
+                  onMacroRun: (run: JudgedMacroRun) => {
+                    macroRun = run;
+                    // A setup macro (index < 0) is case mechanics: its checks aren't what the case proves.
+                    if (step.index < 0) return;
+                    for (const s of run.steps) {
+                      if (s.expected && s.actual) macroChecks.push({ expected: s.expected, actual: s.actual });
+                    }
+                  },
+                }
+              : {}),
+          };
+          const macro = () => (macroRun ? { macro: macroRecordOf(step.index, macroRun) } : {});
           try {
             const detail = await executeStep((cap) => group.route(cap), step, stepExec);
             steps.push({
@@ -287,6 +586,8 @@ export class Runner {
               verb: step.verb,
               outcome: "passed",
               durationMs: Date.now() - sStart,
+              startedAt,
+              ...macro(),
               detail,
               ...(stepArtifacts.length ? { artifacts: stepArtifacts.map((a) => a.path) } : {}),
               ...(stepArtifacts.find((a) => a.baseline)?.baseline
@@ -297,6 +598,24 @@ export class Runner {
             if (step.invariant) invariantReads.push({ ...step.invariant, actual: detail });
             for (const a of stepArtifacts) testArtifacts.push(a.path);
           } catch (err) {
+            if (err instanceof StepSkip) {
+              // Nothing honest can be said about this step here (a macro paused for a
+              // person nobody is there for): the case is a skip, never a pass, and the
+              // steps after it would run on a state nobody checked.
+              steps.push({
+                index: step.index,
+                verb: step.verb,
+                outcome: "skipped",
+                durationMs: Date.now() - sStart,
+                startedAt,
+                ...macro(),
+                skip: err.skip,
+              });
+              this.events?.stepEnd(caseId, stepLabel, "skip", Date.now() - sStart, { skipReason: err.message });
+              outcome = "skipped";
+              testSkip = err.skip;
+              break;
+            }
             const reason = err instanceof MctpRpcError ? err.reason : undefined;
             // AUTO-CAPTURE ON FAILURE (ROADMAP §5.4): if a `screenshot`-capable
             // surface is connected, best-effort grab the screen and attach it to the
@@ -312,19 +631,38 @@ export class Runner {
               });
               if (onFail) failArtifacts.push(onFail.path);
             }
+            // A classified failure says whether the step got a clean read (`fail`) or not
+            // (`error`); otherwise a matrix-mechanics step (index < 0) is the error.
+            const stepStatus =
+              step.index < 0
+                ? "error"
+                : err instanceof StepFailure
+                  ? err.failureType === "Error"
+                    ? "error"
+                    : "fail"
+                  : "fail";
             steps.push({
               index: step.index,
               verb: step.verb,
               outcome: "failed",
               durationMs: Date.now() - sStart,
+              startedAt,
+              status: stepStatus,
+              ...macro(),
+              ...(err instanceof StepFailure && err.expected
+                ? { expected: err.expected, ...(err.actual ? { actual: err.actual } : {}) }
+                : {}),
               error: { message: errMessage(err), ...(reason ? { reason } : {}) },
               ...(failArtifacts.length ? { artifacts: failArtifacts } : {}),
             });
             // A broken invariant reports the ORACLE's expected/actual on the wire,
             // so a live view shows what was demanded, not just that something threw.
-            this.events?.stepEnd(caseId, stepLabel, step.index < 0 ? "error" : "fail", Date.now() - sStart, {
+            this.events?.stepEnd(caseId, stepLabel, stepStatus, Date.now() - sStart, {
               detail: errMessage(err),
               ...(step.invariant ? { expected: step.invariant.expected, actual: errMessage(err) } : {}),
+              ...(err instanceof StepFailure && err.expected
+                ? { expected: err.expected, ...(err.actual ? { actual: err.actual } : {}) }
+                : {}),
               ...(failArtifacts.length ? { evidence: failArtifacts } : {}),
             });
             if (step.invariant) invariantReads.push({ ...step.invariant, actual: errMessage(err) });
@@ -337,7 +675,13 @@ export class Runner {
               // while authored assertion failures retain their MCTP reason and
               // report as `fail`. A broken `expect:` branch is the canonical
               // fail — the steps ran, the EXPECTATION is what gave way (spec §4).
-              type: step.invariant ? "INVARIANT_FAILED" : step.index < 0 ? "Error" : reason ?? "Error",
+              type: step.invariant
+                ? "INVARIANT_FAILED"
+                : step.index < 0
+                  ? "Error"
+                  : err instanceof StepFailure
+                    ? err.failureType
+                    : reason ?? "Error",
             };
             break;
           }
@@ -397,6 +741,15 @@ export class Runner {
       ...(failure ? { failure } : {}),
       ...(testSkip ? { skip: testSkip } : {}),
       ...(invariant ? { invariant } : {}),
+      ...(!invariant && macroChecks.length
+        ? {
+            checks: {
+              expected: macroChecks.map((c) => c.expected).join(" AND "),
+              actual: macroChecks.map((c) => c.actual).join(" ; "),
+            },
+          }
+        : {}),
+      ...(test.expectation ? { expectation: test.expectation } : {}),
       ...(brittle ? { brittle: true } : {}),
       ...(notes.length ? { notes } : {}),
       ...(testArtifacts.length ? { artifacts: testArtifacts } : {}),
@@ -469,7 +822,10 @@ export class Runner {
         ...(outputDir ? { artifactsDir: artifactDirFor(outputDir, meta.target, test.name) } : {}),
         ...(outputDir ? { baselineDir: baselineDirFor(outputDir, meta.target) } : {}),
       };
+      const recording = await this.startCaseRecording(driver, exec.artifactsDir);
       const result = await this.runTest(test, descriptor, driver.url, exec, meta, provisioned.agents ?? []);
+      await recording?.finish(result);
+      await provisioned.coverage?.afterCase(caseIdOf(test.name, meta.target, test.matrixCase?.id));
       failed = result.outcome === "failed";
       // Surface the boot-log mod-load detection (F5) on the result + as a human note.
       // Informational here (any hard `MOD_NOT_LOADED` gate fires in the provisioner);
@@ -548,8 +904,15 @@ export class Runner {
     provision: () => Promise<ProvisionHandle>,
     defaultUsername = "Tester",
     outputDir?: string,
+    options: CaseRunOptions = {},
   ): Promise<TestResult[]> {
     if (tests.length === 0) return [];
+    // Nothing to boot for when every case is by hand.
+    if (tests.every((test) => test.manual)) {
+      const results: TestResult[] = [];
+      for (const test of tests) results.push(await this.runManual(test, meta, options));
+      return results;
+    }
     const selections = tests.map((test) => this.selectDriver(test, meta.driverPin));
     const descriptor = selections[0]!.descriptor;
     if (!descriptor || selections.some((selection) => selection.descriptor?.id !== descriptor.id)) {
@@ -584,6 +947,15 @@ export class Runner {
       provisioned = await provision();
       driver = await descriptor.create(meta.launch);
       for (const test of tests) {
+        const gated = options.gate?.(test, results);
+        if (gated) {
+          results.push(this.gatedResult(test, meta, gated));
+          continue;
+        }
+        if (test.manual) {
+          results.push(await this.runManual(test, meta, options));
+          continue;
+        }
         const caseName = test.matrixCase ? `${test.name}-${test.matrixCase.id}` : test.name;
         const exec: ExecContext = {
           host: provisioned.host,
@@ -592,7 +964,10 @@ export class Runner {
           ...(outputDir ? { artifactsDir: artifactDirFor(outputDir, meta.target, caseName) } : {}),
           ...(outputDir ? { baselineDir: baselineDirFor(outputDir, meta.target) } : {}),
         };
+        const recording = await this.startCaseRecording(driver, exec.artifactsDir);
         const result = await this.runTest(test, descriptor, driver.url, exec, meta, provisioned.agents ?? []);
+        await recording?.finish(result);
+        await provisioned.coverage?.afterCase(caseIdOf(test.name, meta.target, test.matrixCase?.id));
         if (test.matrixCase) {
           result.matrixCase = {
             id: test.matrixCase.id,

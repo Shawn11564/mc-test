@@ -130,6 +130,9 @@ A target fully describes one place to run tests. Required keys are marked ✅.
 | `ports` | `PortRequest` | — | auto | Fixed/override port hints. Normally omitted so the runner allocates from the pool (§2.5). |
 | `env` | map<string,string> | — | `{}` | Extra environment variables for the booted process(es). |
 | `timeoutSec` | int | — | `300` | Per-instance boot+ready budget. Exceeding it fails the instance with `BOOT_TIMEOUT`. |
+| `jvmArgs` | list<string> | — | `[]` | **Implemented.** Extra JVM options for the **server** process, after the heap defaults (`-Xms1G -Xmx2G`) and before the jar or Forge/NeoForge `@args` file — e.g. a debug agent. Every launch spec takes them (Paper, Fabric/Quilt, Forge/NeoForge, vanilla). The coverage agent is added by `coverage:`, not here. |
+| `coverage` | `{ includes: list<string>, excludes?: list<string> }` | — | off | **Implemented (commandcenter spec/50 §4.3).** Measure which SUT lines each test case ran: the runner puts the JaCoCo agent on the server JVM (on its own loopback port), dumps and resets it after boot, after every case and at teardown, and reports every case against the classes JaCoCo instrumented. `includes` are JaCoCo class patterns (`dev.mrshawn.mapfactions.*`; `*` any characters, `?` one); `excludes` leaves classes out even when included — test code such as `dev.mrshawn.mapfactions.gametest.*`, which would otherwise read as never-run product code. The CLI's `--coverage <a.*,b.*>` sets the includes for every selected target (a target's own excludes still hold). See §6.2. |
+| `macros` | string \| list<string> | — | — | **Implemented.** The folder(s) of `.macro` files the server agent reads (`MCTEST_MACROS`, `docs/MACROS.md` §2) — what `macro` steps and `mc-test run --features` run. Relative to the working directory. |
 | `tags` | list<string> | — | `[]` | Free-form labels used by `suites[].targets` selectors and CLI `--target-tag` filters (e.g. `ci`, `gui`, `slow`). |
 
 > **`Source` vs `{ref}`.** Anywhere a `Source` is accepted you may instead write
@@ -508,7 +511,9 @@ server, and the runner **launches and babysits** that client via `/packages/driv
    downloads the **client jar + libraries** and (when `client.downloadAssets` is enabled) the **asset
    bundle**, then fetches the **Fabric loader profile** from `meta.fabricmc.net` → the **loader
    libraries** (the resolved loader version is **pinned** per run), and extracts the **LWJGL natives**
-   via a dependency-free ZIP reader. All of this is keyed into a **content-addressed cache shared
+   via a dependency-free ZIP reader (for the host's arch: an arch-less `natives-<os>` jar is x86-64; on
+   arm64 the natives Mojang doesn't ship, `natives-linux-arm64` above all, come from Maven Central, as
+   Loom does). All of this is keyed into a **content-addressed cache shared
    across runs** (the same `provision.cacheDir` discipline as server jars, §1.8). It then stages a
    per-instance `gameDir/mods/` with the **SUT's client mod(s)** (`Target.mods`, via the launch
    profile `Target.client.mods`, §5.2) **alongside the client agent** resolved by the `agentResolver`
@@ -887,7 +892,7 @@ All servers boot with **`online-mode=false`** (forced, §2.7). Consequences and 
 | `artifacts.onFailure` | list | `[server-log, client-log, screenshot, world-diff]` | What to capture when a test fails. |
 | `artifacts.onSuccess` | list | `[]` | Usually nothing (keep runs cheap). |
 | `artifacts.dir` | string | `<outputDir>/artifacts/<target>/<test>` | Where captures land. |
-| `video` | `off\|on-failure\|always` | `off` | Record the rendered client (ffmpeg from the X display / framebuffer); only meaningful for rendered targets. |
+| `video` | `off\|on-failure\|always` | `off` | *Planned key, not read yet.* What exists is the CLI flag **`--video [fps]`** (DRIVERS.md §2.4): every rendered-client case on a managed Xvfb is filmed from its framebuffer into `<artifacts>/video/` (frames, `frames.json`, `frames.ffconcat`, and `video.mp4` when ffmpeg is there). |
 | `keepLogsOnSuccess` | bool | `false` | Keep `server.log`/`client.log` even when green. |
 
 Artifacts captured: `server.log`, `client.log` (rendered targets), `screenshot` (from the
@@ -925,6 +930,37 @@ the matrix without scraping the XML.
 > `DRIVERS.md` §3.7).
 
 ---
+
+### 6.2 Code coverage (`coverage:`)
+
+With `coverage: { includes: [...], excludes: [...] }` on a target (or `--coverage` on the CLI), every boot of that target runs the
+JaCoCo agent (`output=tcpserver`, a free loopback port, `classdumpdir` under the report) and the runner dumps it with
+reset at every case boundary, so each case owns its own `.exec`. After the run it merges them into `all.exec` and
+reads each one with `packages/runner/resources/jacoco/CoverageReport.java` (a single-file program on JaCoCo's own CLI
+jar):
+
+- **Against `classdumpdir`, not the jar.** A loader can rewrite a class before JaCoCo sees it — Fabric strips
+  `@Environment(CLIENT)` members on a server, mixins edit their targets — and then the jar's bytes no longer match the
+  execution data, which JaCoCo silently reads as *not run* (a false red). The dump holds the bytes that ran, so every
+  loaded class matches; `mismatches` in results.json lists any that don't (there should be none).
+- **Never-loaded classes still count.** Classes that never loaded never reached the dump, so they come from the
+  deployed jars (SUT mods/plugins and agents, nested jars included): no data, so they show as not run instead of
+  vanishing from the denominator.
+- **Mixins are n/a.** A class annotated `@Mixin` runs inside the class it targets, so its lines can't be attributed:
+  its source is listed under `na`, never as uncovered.
+
+results.json gains, per case, `coverage: { exec, lines: { "<package/File.java>": [line…] } }`, and at the top level
+`coverage[]` per target: `lines { total, covered }`, `files { "<source>": { lines, covered } }`, `na`, `mismatches`,
+and the paths of `all.exec` and each boot's class dump (relative to results.json's folder).
+
+**In IntelliJ:** `mc-test coverage export --ide build/classes/java/main` (Gradle: `./gradlew mcTestCoverageIde`)
+writes an `.exec` keyed to the module's own compiled classes — IntelliJ's Run › Show Coverage Data only shows bytes
+that ran, and a Fabric mod's remapped jar never matches its `build/classes` — by re-keying the hits method by method
+(`resources/jacoco/RekeyExec.java`). Add it with Run › Show Coverage Data… › +.
+
+Proof on real servers: `node tests/e2e/run-coverage.mjs [neoforge|fabric|fabric-strip]` (per-case attribution,
+the loader-rewrite hazard, never-loaded classes, mixins n/a, and the IntelliJ export). Coverage of a Paper plugin uses
+the same path (Paper doesn't rewrite plugin classes) but isn't proven on a real boot yet.
 
 ## 7. End-to-end: the regions example across the matrix
 
@@ -996,3 +1032,5 @@ Stable, machine-readable codes surfaced in reports and CLI:
 - [AUTHORING.md](./AUTHORING.md) — fluent API / YAML steps / record-replay (the *write-once*
   layer).
 - [`/examples/regions`](../examples/regions) — the canonical SUT + test this doc references.
+
+For reproducible player exploration, `crawl` defaults the generated world's `level-seed` to `mc-test-exploration` unless the target supplies one. Fresh instances isolate both world and plugin/mod data. Explicit setup must also stabilize starting player positions (Bukkit `playerPosition` fixture or the project's native bench macros). External stores need project-specific isolation. See PLAYER_EXPLORATION.md.

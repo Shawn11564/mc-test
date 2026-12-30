@@ -3,13 +3,15 @@
  * injects it into every stateful call. In M2 a session wraps a single
  * connection; the multi-connection (driver + server agent) fan-out is M3.
  */
-import { MctpClient } from "../drivers/MctpClient.js";
+import { MctpClient, type NotificationListener } from "../drivers/MctpClient.js";
 
 export interface SessionCreateParams {
   protocolVersion: string;
   requiredCapabilities: string[];
   optionalCapabilities?: string[];
   constraints?: { mcVersionRange?: string; loader?: string };
+  /** The agent's handshake token, when it is configured with one (PROTOCOL.md §4.2, spec/42). */
+  auth?: { token: string };
 }
 
 export interface SessionCreateResult {
@@ -36,6 +38,7 @@ export class Session {
       requiredCapabilities: params.requiredCapabilities,
       ...(params.optionalCapabilities ? { optionalCapabilities: params.optionalCapabilities } : {}),
       ...(params.constraints ? { constraints: params.constraints } : {}),
+      ...(params.auth ? { auth: params.auth } : {}),
     });
     this.sessionId = result.sessionId;
     this.granted = result.grantedCapabilities ?? [];
@@ -45,6 +48,16 @@ export class Session {
   /** Issue a stateful method, injecting `sessionId`. */
   call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     return this.client.call<T>(method, { sessionId: this.sessionId, ...params });
+  }
+
+  /** Listen to the agent's notifications on this session's connection (see `MctpClient.onNotification`). */
+  onNotification(listener: NotificationListener): () => void {
+    return this.client.onNotification(listener);
+  }
+
+  /** Called when this session's connection closes (see `MctpClient.onClose`). */
+  onClose(listener: () => void): () => void {
+    return this.client.onClose(listener);
   }
 
   /** Best-effort graceful close. */

@@ -13,8 +13,39 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Outcome, StepResult, TestResult } from "../model/result.js";
+import type { TargetCoverageReport } from "../coverage/Coverage.js";
 
 export type CaseStatus = "pass" | "fail" | "error" | "skip";
+
+/**
+ * One step of a case, as the `--events` stream named it (`step` is the same
+ * label, so a replay can be checked against the report step for step). A
+ * `macro` step is followed by the macro's own steps (`<i>.<seq>:<kind>`,
+ * `parent: "<i>:macro"`), each with the runner's verdict and, for a check, the
+ * evidence window it was judged from.
+ */
+export interface ResultStep {
+  step: string;
+  status: CaseStatus;
+  ms: number;
+  started_at?: string;
+  detail?: string;
+  skip_reason?: string;
+  parent?: string;
+  depth?: number;
+  kind?: string;
+  text?: string;
+  where?: string;
+  expected?: string;
+  actual?: string;
+  who?: string;
+  told?: Array<{ seq: number; text: string }>;
+  window_ms?: number;
+  closed_by?: string;
+  /** The agent's own reading of a check: compared, never the verdict. */
+  hint?: string;
+  agent_status?: string;
+}
 
 export interface ResultCase {
   id: string;
@@ -33,6 +64,20 @@ export interface ResultCase {
    * circular oracles sneak back in). Carries the authored justification.
    */
   exception?: string;
+  /** Every step the case ran, in order, with macro steps under their `macro` step. */
+  steps?: ResultStep[];
+  /** The `features.yml` expectation this case judges (`mc-test run --features`, spec/50 §4.1). */
+  expectation?: string;
+  feature?: string;
+  section?: string;
+  /** How the expectation is tested: `macro`, `mctest` or `hand`. */
+  how?: string;
+  /** Who gave the verdict: the runner, or a person at the bench for a by-hand expectation. */
+  judged_by?: "runner" | "person";
+  /** `bench` for a macro run `mc-test watch` saw on a bench server; absent for a run this runner started. */
+  origin?: "run" | "bench";
+  /** The lines this case ran (per `package/File.java`) and its own `.exec` (spec/50 §4.3). */
+  coverage?: { exec: string; lines: Record<string, number[]> };
 }
 
 /** A static §5.3 finding about the run's tests (vacuous branch / dead dimension). */
@@ -59,6 +104,8 @@ export interface ResultsReport {
    * silently inflating the completeness bar.
    */
   lints?: ResultLint[];
+  /** Code coverage per target that had `coverage:` (spec/50 §4.3): lines with code, lines run, mixins n/a. */
+  coverage?: TargetCoverageReport[];
 }
 
 /** Run-level facts the reporter cannot derive from the results alone. */
@@ -71,6 +118,8 @@ export interface ResultsReportOptions {
   declared?: number;
   /** Static §5.3 findings for the tests in this run. */
   lints?: ResultLint[];
+  /** Code coverage per target that had `coverage:` (spec/50 §4.3). */
+  coverage?: TargetCoverageReport[];
 }
 
 /**
@@ -90,6 +139,65 @@ function classifyStatus(outcome: Outcome, failureType: string | undefined): Case
 
 function failedStepOf(steps: StepResult[]): StepResult | undefined {
   return steps.find((s) => s.outcome === "failed");
+}
+
+const statusOf = (s: StepResult): CaseStatus =>
+  s.status ?? (s.outcome === "passed" ? "pass" : s.outcome === "failed" ? "fail" : "skip");
+
+/** The label of the step that failed — the macro step inside a `macro` step when one failed. */
+function failedLabelOf(step: StepResult): string {
+  const inner = step.macro?.steps.find((m) => m.status === "fail" || m.status === "error");
+  return inner ? inner.label : `${step.index}:${step.verb}`;
+}
+
+const dropUndefined = <T extends object>(value: T): T =>
+  Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;
+
+/** The report's step rows: every step, a `macro` step's own steps right after it. */
+export function resultStepsOf(steps: StepResult[]): ResultStep[] {
+  const out: ResultStep[] = [];
+  for (const s of steps) {
+    const label = `${s.index}:${s.verb}`;
+    out.push(
+      dropUndefined({
+        step: label,
+        status: statusOf(s),
+        ms: s.durationMs,
+        started_at: s.startedAt,
+        detail: s.detail ?? s.error?.message,
+        skip_reason: s.skip ? `${s.skip.reason} — ${s.skip.message}` : undefined,
+        kind: s.macro ? "macro" : undefined,
+        text: s.macro?.title,
+        expected: s.expected,
+        actual: s.actual,
+      }),
+    );
+    for (const m of s.macro?.steps ?? []) {
+      out.push(
+        dropUndefined({
+          step: m.label,
+          status: m.status,
+          ms: m.durationMs,
+          started_at: m.startedAt,
+          detail: m.detail,
+          parent: label,
+          depth: m.depth,
+          kind: m.kind,
+          text: m.text,
+          where: m.where,
+          expected: m.expected,
+          actual: m.actual,
+          who: m.who,
+          told: m.told,
+          window_ms: m.windowMs,
+          closed_by: m.closedBy,
+          hint: m.hint,
+          agent_status: m.agentStatus,
+        }),
+      );
+    }
+  }
+  return out;
 }
 
 /**
@@ -117,14 +225,14 @@ export function caseConfigOf(
 export function toResultCase(r: TestResult): ResultCase {
   const status = classifyStatus(r.outcome, r.failure?.type);
   const failedStep = status === "fail" || status === "error" ? failedStepOf(r.steps) : undefined;
-  const config = caseConfigOf(r, r.matrixCase?.config);
+  const config = caseConfigOf(r, { ...(r.matrixCase?.config ?? {}), ...(r.config ?? {}) });
 
   return {
     id: caseIdOf(r.name, r.target, r.matrixCase?.id),
     config,
     status,
     ms: r.durationMs,
-    ...(failedStep ? { failed_step: `${failedStep.index}:${failedStep.verb}` } : {}),
+    ...(failedStep ? { failed_step: failedLabelOf(failedStep) } : {}),
     // The oracle's verdict, when the test declared one (spec §5–§6). Written on
     // every status, not just failures: a pass that cannot say WHAT it proved is
     // the circular-oracle failure mode in miniature.
@@ -135,9 +243,26 @@ export function toResultCase(r: TestResult): ResultCase {
           invariant_ref: r.invariant.ref,
           ...(r.invariant.exception ? { exception: r.invariant.exception } : {}),
         }
-      : {}),
+      : r.checks
+        ? { expected: r.checks.expected, actual: r.checks.actual }
+        : {}),
     evidence: r.artifacts ?? [],
     ...(r.skip ? { skip_reason: `${r.skip.reason} — ${r.skip.message}` } : {}),
+    ...(r.steps.length ? { steps: resultStepsOf(r.steps) } : {}),
+    ...(r.expectation
+      ? {
+          expectation: r.expectation.id,
+          feature: r.expectation.feature,
+          ...(r.expectation.section ? { section: r.expectation.section } : {}),
+          how: r.expectation.how,
+          // Only a decided case has a judge: a by-hand expectation nobody did is a skip, judged by no one.
+          ...(status === "skip"
+            ? {}
+            : { judged_by: r.expectation.judgedBy ?? (r.expectation.how === "hand" ? "person" : "runner") }),
+        }
+      : {}),
+    ...(r.origin ? { origin: r.origin } : {}),
+    ...(r.coverage ? { coverage: r.coverage } : {}),
   };
 }
 
@@ -154,7 +279,7 @@ export function buildResultsReport(
   sha?: string,
   options: ResultsReportOptions = {},
 ): ResultsReport {
-  const { declared, lints } = options;
+  const { declared, lints, coverage } = options;
   const cases = results.map(toResultCase);
   const passed = cases.filter((c) => c.status === "pass").length;
   const failed = cases.filter((c) => c.status === "fail").length;
@@ -176,6 +301,7 @@ export function buildResultsReport(
     ...(sha ? { sha } : {}),
     cases,
     ...(lints?.length ? { lints } : {}),
+    ...(coverage?.length ? { coverage } : {}),
   };
 }
 

@@ -28,6 +28,8 @@ export interface ConnDef {
   role: "driver" | "agent";
   /** Negotiation constraints (mc/loader), forwarded to `session.create`. */
   constraints?: { mcVersionRange?: string; loader?: string };
+  /** Handshake token for an agent configured with one (a long-lived bench agent). */
+  token?: string;
 }
 
 /** A live, negotiated connection within the group. */
@@ -66,6 +68,7 @@ export class SessionGroup {
           requiredCapabilities: def.required,
           ...(def.optional ? { optionalCapabilities: def.optional } : {}),
           ...(def.constraints ? { constraints: def.constraints } : {}),
+          ...(def.token ? { auth: { token: def.token } } : {}),
         });
         this.conns.push({ def, client, session });
       } catch (err) {

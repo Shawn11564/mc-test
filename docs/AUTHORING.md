@@ -64,6 +64,7 @@ test("regions-open-testregion")
 | `type` | `{ text, selector?, clear?, submit? }` | `typeText` | |
 | `press` | `{ key }` | `pressKey` | semantic key name (`ENTER`, `ESCAPE`). |
 | `screenshot` | `{}` | `screenshot` | rendered-client drivers only. |
+| `wait` | `1500` or `{ ms }` (≤ 60 000) | — | a fixed runner-side hold, for **filmed** runs (`--video`): let a GUI settle before its screenshot, keep a shot on screen long enough to watch. Never a way to wait for state: use a `waitFor*` verb for that. |
 | `useBlock` | `{ pos: {x,y,z}, face, hand?, sneak?, cursor? }` | `worldInteraction` | act on the world AS the player (`sneak: true` suppresses the block's own use behavior, so a held item places against the clicked face). |
 | `attackBlock` | `{ pos, face, breakBlock? }` | `worldInteraction` | |
 | `setHeldItem` | `"minecraft:oak_sign"` or `{ item?, slot?, hand? }` | `worldInteraction` | |
@@ -79,6 +80,7 @@ test("regions-open-testregion")
 | `fixture` | `{ name, args }` or `{ reset: true }` | `fixtures` | deterministic setup; `reset` reverts session fixtures. |
 | `spawnFakePlayer` | `{ name, at?, gameMode?, persist? }` | `fakePlayers` | native on `server-fabric`/`server-forge`/`server-neoforge` and on `server-bukkit` when its Mojang-mapped-runtime probe succeeds (Paper 1.20.5+); Carpet fallback otherwise (Spigot / old Paper skip honestly). `persist: true` = spec/42 bench actor (survives session close). |
 | `act` | `{ name (or handle), verb, args? }` | `fakePlayers` | drive one **actor verb** on a fake this run spawned. Native backend only — a Carpet-backed agent has no `player.act` and the step fails loudly rather than no-op'ing. |
+| `macro` | `"name args"` (what follows `/m`) or `{ name, args?, as?, timeoutMs? }` | `benchMacros` | run one of the project's saved macros on the server agent; **the runner judges every check** from the evidence window the agent reports (docs/MACROS.md §9). Passes when the run ends `done` and every check passed; a `pause` in an unattended run is a skip that needs a person. `as` is an agent-owned actor (`{me}` in the macro); omit to run as the console. Default budget 120 s. server-neoforge and server-fabric only — elsewhere the step honestly skips. |
 
 ### Actor verbs (`act`)
 
@@ -108,6 +110,21 @@ callback first, then the vanilla method). Address it by the `name:` you spawned 
 
 Assert on **server state** afterwards (`assertPluginState`, `getContainer`, `getEntities`), never on
 what an actor "saw" — it has no client, so there is nothing to have seen.
+
+### Check macros (`macro`)
+
+A project's check macros (docs/MACROS.md) — an actor walks through a rule while `expect` lines say what it should be
+told — run as one step. In the stream and in `results.json` the macro's own steps appear under it (`0.1:command`,
+`0.2:expect`, …), each with the runner's verdict; a red check shows what the player was told instead.
+
+```yaml
+name: membership-leader-only
+requires: { benchMacros: true }
+steps:
+  - spawnFakePlayer: { name: Bob, persist: true }
+  - macro: "member.leader-only Bob"                      # as the console
+  - macro: { name: member.accept, args: Bob, as: Alice }  # as an agent-owned actor
+```
 
 ## Selectors (semantic, never coordinates)
 
@@ -267,13 +284,130 @@ Keep every mutant you write — a bug that reached a test becomes a permanent ne
 [`tests/MUTANTS.md`](../tests/MUTANTS.md) for the convention (a labeled branch, one commit, the
 expected-red cases recorded) and for this repo's worked example.
 
+## Features: `mc-test/features.yml`
+
+A project's **features**, what each one is **expected** to do, and **how** each expectation is tested, in one file
+versioned with the code (commandcenter spec/50 §4.1). Command Center's Features pane reads and writes it; a Claude
+session can map a project into it, but everything mapped starts `proposed`, and **only expectations a person
+approved run**. Schema: `packages/protocol/schema/features.schema.json` (TypeBox source: `packages/protocol/src/features.ts`).
+
+```yaml
+version: 1
+macros: playtest/macros              # where the project's .macro files are (for checking how: { macro })
+run:
+  as: Alice                          # the agent-owned actor every macro check runs as ({me}); default: the console
+  setup: [{ macro: cast }]           # macros run once before the first expectation (as the console unless `as:`)
+features:
+  - id: org.membership               # stable; guide boxes cite expectation ids
+    section: "2.3 Membership"        # the test guide's section number + name
+    summary: Joining, inviting, kicking and leaving a faction.
+    sources: [docs/TEST_GUIDE.md#2.3, docs/MACRO_TEST_GUIDE.md#2.3]
+    setup: [{ macro: org.north }]    # run once before this feature's first macro check
+    expectations:
+      - id: org.membership.leader-only
+        text: A plain member can't set the flag or the uniform, or withdraw.
+        told: "Only the faction leader can do that"       # copied from en_us.json, never paraphrased
+        how: { macro: member.leader-only, args: Bob }      # or { mctest: tests/x.mctest.yml } or { hand: "…" }
+        state: approved                                    # proposed | approved
+        approved: { by: user, on: 2026-10-12, sha: 4e1c0a2, hash: "sha256:…" }
+        source: "MACRO_TEST_GUIDE §2.3 step 6"             # or "Claude: <why>" for a proposal
+```
+
+Paths are relative to the **project root** (the folder that holds `mc-test/`). An expectation's id should start with
+its feature's.
+
+**Approval pins.** `approved.hash` is `sha256:` + 16 hex digits of the expectation's `text`, `told` and `how` when it
+was approved (`expectationHash` in `@mc-test/runner`; the Features pane writes it). If any of the three changes
+afterwards — by a person or an agent — the pin no longer matches and `validate-features` fails until someone approves
+it again: an approved expectation can't move quietly (spec/50 D4; an agent diff that edits one is a self-judging diff).
+
+### `mc-test validate-features [mc-test/features.yml]`
+
+| Rule | Checks |
+|------|--------|
+| `schema` | the file has the shape above (a file that doesn't is checked no further) |
+| `unique-id` | every feature and expectation id appears once |
+| `id-prefix` | *(warning)* an expectation's id starts with its feature's |
+| `macro-call` | every `how: { macro, args }` and setup step names a macro that exists, with arguments that fit — checked by the agent core's own `GuideCheck` binder (`--calls`), so it's the rule `/m` itself applies |
+| `macro-file` | the macro files parse |
+| `mctest-file` | every `how: { mctest }` file exists and loads |
+| `approved` | an approved expectation says who approved it and when, and its pin still matches |
+| `guide-box` | with `--guide <md>[,<md>]`: in every section a feature covers, each box (`- [ ]`) cites an expectation with `<!-- expect: <id> -->`, every cited id exists, and every approved expectation has a box (spec/50 D5) |
+| `told-lang` | *(warning)* each `told` can be found in the lang file (`src/main/resources/assets/*/lang/en_us.json`, or `--lang`) |
+
+Options: `--guide <md>[,<md>]`, `--macros <dir>` (else the file's `macros:`), `--lang <json>`. Exit 1 on any error.
+Macro calls need the agent core jar (`gradlew :core:jar` in `agents/`; or `MCTEST_AGENT_CORE_JAR`, or the
+`publishToMavenLocal` copy); without it the check reports that it couldn't check, as an error, never a pass. The fixture
+project `tests/fixtures/features-project` has a valid file and one broken file that fails each rule once.
+
+### `mc-test run --features`
+
+Runs the **approved** expectations, in the file's order:
+
+- **macro** ones through `bench.runMacro`, judged by the runner (docs/MACROS.md §9), **on one boot per target** — state
+  flows forward the way the test guide's does. The file's `run.setup` runs on the first case and a feature's `setup` on
+  its first macro case, as setup steps (`-1:macro`, `-2:macro`, … — case mechanics); a setup that fails is an `error`
+  there, and every later case it guards is skipped `SETUP_FAILED`;
+- **by-hand** ones are counted skips (`BY_HAND`), listed as a to-do at the end; with **`--at-bench`** (a person is
+  there) the run stops at each and asks in the terminal — passed, failed, or skip — and a macro's `pause` waits for them;
+  their verdict is reported `judged_by: "person"`;
+- **`.mctest`** ones run as their test file, in their own environment, after the sequence;
+- **proposed** ones never run.
+
+One `results.json` case per expectation (`<expectation id>@<target>`; a matrix test's cases carry its case id), with
+`expectation`, `feature`, `section`, `how` and `judged_by`; the `--events` stream carries the same fields on
+`case-start`.
+
+```bash
+mc-test run --features --target neoforge-1.21.1                 # boot the target from mc-test.yml
+mc-test run --features --section 2.3 --agent ws://127.0.0.1:25571/mctp   # a bench server that's already up
+mc-test run --features --at-bench --section 2.3                  # you're there: by-hand steps ask you
+```
+
+`--section` takes a section number (`2.3`; `2` takes all of 2.x), a section name, or a feature id (and its children);
+`--expectation <id>` runs one. With **`--agent <url>`** nothing boots: the run uses the bench server's world as it is
+(its actors, its banks) — how Command Center's Validate runs against a running bench server; `.mctest` expectations
+are honest skips (`ATTACHED`) there, and `--agent-token` (or `MCTEST_AGENT_TOKEN`) answers an agent configured with a
+token. A file with errors never runs. Proof on a real server: `node tests/e2e/run-features.mjs [boot|attach]`.
+
+### `mc-test explore`: a bench as an Explore session's tools
+
+Explore (commandcenter spec/50 D3, D8) has Claude drive one section live and write **notes**, never verdicts: what
+matches an expectation, a new **proposal**, or a question for the person. `mc-test explore` is its tool surface: an
+MCP server on stdio that the Claude session starts (`--mcp-config`), and that gives it nothing else.
+
+```bash
+mc-test explore --features mc-test/features.yml --section 2.6 --matrix mc-test/mc-test.yml --target playtest-1.21.1
+mc-test explore --section 2.6 --agent ws://127.0.0.1:25571/mctp      # a bench that's already up, its world as it is
+```
+
+| Tool | Does |
+|------|------|
+| `macros` | The project's macros: name, parameters, description, checks. |
+| `run_macro` | Runs one (`bench.runMacro`), judged by the runner as in a Validate run; answers with every step and what each check saw. |
+| `observe` | Optionally one command, as the console or an actor, then everything a player was told for a few seconds. |
+| `act`, `menu`, `spawn` | Drive an actor (`player.act`), read the menu it has open (`player.menu`), bring one in (`player.spawnFake`). |
+| `note` | `matches` (it does what an expectation says: name its id) or `question`. Recorded in the session for Command Center to show. |
+| `propose` | A new expectation in features.yml, always `state: proposed`, with the source `Claude (Explore): …`. |
+
+`propose` is the only write: it adds one expectation (or a feature to hold it) at the end of the right list, touches no
+other line, and refuses an id that exists, so it can't edit, approve or remove anything. Command Center starts the
+session with mc-test's tools and read-only file tools only (no edits, no shell).
+
+With `--matrix`/`--target` it boots the bench itself: a fresh world, the file's `run.setup` and the section's features'
+`setup`, and a scratch macro folder added to `MCTEST_MACROS`. `observe` needs that folder: what a player is told is only
+kept by the macro engine, so it runs a one-off macro there whose last line is a negated check on a text nobody is ever
+told, and the check's window holds everything said. Attached (`--agent`), `observe` needs `--scratch <a folder in the
+bench's MCTEST_MACROS>`. A tool called while the bench is still booting says so and asks to be called again. The bench
+stops when the session ends.
+
 ## Capabilities & honest skips
 
 A test (or step) declares `requires:`; the runner runs it only if the selected driver — plus
 any co-selected agents — advertises every key. Otherwise it **skips with a reason** (never a
 false pass). Keys: `chat`, `command`, `containerGui`, `clientScreens`, `screenshot`,
-`rendering`, `worldTruth`, `pluginState`, `fixtures`, `fakePlayers`, `typeText`, `pressKey`,
-`testIdTags`. The headless bot advertises `chat/command/containerGui/typeText/pressKey`;
+`rendering`, `worldInteraction`, `worldTruth`, `pluginState`, `fixtures`, `fakePlayers`, `typeText`, `pressKey`,
+`testIdTags`, `benchMacros`. The headless bot advertises `chat/command/containerGui/typeText/pressKey`;
 `server-bukkit` adds `worldTruth/pluginState/fixtures/chat/testIdTags` (and `fakePlayers` only
 with a Carpet backend); `server-fabric` adds `fakePlayers` natively (`backend:"native"`, incl.
 the `player.act` actor verbs). Put GUI assertions behind `containerGui`, server-truth behind
@@ -292,3 +426,7 @@ the `player.act` actor verbs). Put GUI assertions behind `containerGui`, server-
 - **Old versions honestly skip** (`UNSUPPORTED_TARGET` / `VIA_BRIDGE_UNAVAILABLE`) in v1.0 —
   see [`ENVIRONMENTS.md`](./ENVIRONMENTS.md).
 - Author **semantic** selectors; if a label is dynamic, have your SUT stamp a `testId`.
+
+## Breadth-first player profiles
+
+`mc-test crawl <profile.explore.yml> --target <id>` runs bounded player exploration alongside ordinary authored tests. Profile steps use explicit player names, finite command parameter variations, prerequisite predicates and optional checks. It exports evidence and replayable profiles without approving new feature expectations. The complete contract and runnable examples are in [PLAYER_EXPLORATION.md](./PLAYER_EXPLORATION.md).

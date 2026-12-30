@@ -15,6 +15,8 @@ import { PIXEL_CAPABILITIES } from "@mc-test/driver-pixel/capabilities";
 export interface DriverHandle {
   url: string;
   stop: () => Promise<void>;
+  /** The client's screen as a file the runner can film (`--video`), when the driver has one. */
+  framebuffer?: () => string | undefined;
 }
 
 /**
@@ -24,6 +26,9 @@ export interface DriverHandle {
  * inject. Drivers that need no launch (e.g. headless) ignore it.
  */
 export interface DriverLaunchContext {
+  username?: string;
+  workDir?: string;
+  cacheDir?: string;
   mc?: string;
   loader?: string;
   /** Pinned loader version (Forge/NeoForge need it for the modular launch). */
@@ -32,6 +37,8 @@ export interface DriverLaunchContext {
   mods?: string[];
   clientAgentJar?: string;
   windowSize?: string;
+  /** Start the client on a display it can be filmed from (`--video`, commandcenter spec/53). */
+  filmable?: boolean;
   /**
    * `java` executable to launch the rendered client with. The client's LWJGL build is MC-version
    * specific (e.g. LWJGL 3.3.1 in MC ≤1.20.x SIGSEGVs on Java 21 — "Unsupported JNI version"), so the
@@ -125,6 +132,10 @@ export const SERVER_DRIVER_CAPABILITIES: Capabilities = {
   pluginState: true,
   fixtures: true,
   fakePlayers: true,
+  // Saved macros run on the server agent (bench.runMacro): a server-owned surface, so a
+  // macro-only test (`mc-test run --features`) picks this driver. An agent without it
+  // refuses the session and the test skips with unmet [benchMacros].
+  benchMacros: true,
   loader: ["spigot", "paper", "folia", "fabric", "forge", "neoforge", "quilt", "vanilla"],
   mcVersionRange: ">=1.8",
 };
@@ -172,7 +183,7 @@ export function defaultRegistry(): DriverRegistry {
       const { InProcessDriver } = await import("@mc-test/driver-inprocess");
       const driver = new InProcessDriver({ ...(ctx ?? {}) });
       const { url } = await driver.start();
-      return { url, stop: () => driver.stop() };
+      return { url, stop: () => driver.stop(), framebuffer: () => driver.framebufferFile };
     },
   });
   registry.register({

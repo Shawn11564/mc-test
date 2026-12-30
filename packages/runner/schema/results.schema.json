@@ -50,6 +50,11 @@
           "message": { "type": "string" }
         }
       }
+    },
+    "coverage": {
+      "type": "array",
+      "description": "Code coverage per target that had `coverage:` (or ran under `--coverage`): the JaCoCo agent on the server JVM, reported against the classes it instrumented (classdumpdir), so a class the loader rewrote still matches (commandcenter spec/50 §3.2, §4.3).",
+      "items": { "$ref": "#/definitions/targetCoverage" }
     }
   },
   "definitions": {
@@ -102,7 +107,125 @@
         "exception": {
           "type": "string",
           "description": "Present ONLY when a per-case `except:` override replaced the shared invariant for this case, carrying its authored justification. Spec §4: exceptions are allowed but visually flagged — they are where circular oracles sneak back in."
+        },
+        "steps": {
+          "type": "array",
+          "description": "Every step the case ran, in order, named as the --events stream names it (docs/EVENTS.md), so a replay of the stream can be checked against the report step for step. A `macro` step (`<i>:macro`) is followed by the macro's own steps (`<i>.<seq>:<kind>`, `parent: \"<i>:macro\"`), each with the RUNNER's verdict and, for a waitfor/expect, the evidence window it was judged from (PROTOCOL.md §7.5; commandcenter spec/50 §4.2).",
+          "items": { "$ref": "#/definitions/step" }
+        },
+        "expectation": {
+          "type": "string",
+          "description": "The features.yml expectation this case judges (`mc-test run --features`, commandcenter spec/50 §4.1)."
+        },
+        "feature": { "type": "string", "description": "The feature the expectation belongs to." },
+        "section": { "type": "string", "description": "The feature's section (the test guide's numbering, e.g. '2.3 Membership')." },
+        "how": {
+          "type": "string",
+          "enum": ["macro", "mctest", "hand"],
+          "description": "How the expectation is tested: a check macro, an .mctest test, or by hand."
+        },
+        "judged_by": {
+          "type": "string",
+          "enum": ["runner", "person"],
+          "description": "Who gave the verdict: the runner, or a person at the bench for a by-hand expectation (`--at-bench`). Absent on a skip: nobody judged it."
+        },
+        "origin": {
+          "type": "string",
+          "enum": ["run", "bench"],
+          "description": "'bench' for a macro run `mc-test watch` saw on a running bench server (someone typed /m, or another runner started it); absent for a case this runner started."
+        },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["exec", "lines"],
+          "description": "The lines this case ran, per source file, from its own .exec (JaCoCo dumped and reset at every case boundary; commandcenter spec/50 §4.3). Present for targets with `coverage:` (or `--coverage`).",
+          "properties": {
+            "exec": { "type": "string", "description": "The case's .exec, relative to results.json's folder." },
+            "lines": {
+              "type": "object",
+              "description": "'package/File.java' → the line numbers this case executed (only files it touched).",
+              "additionalProperties": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
+            }
+          }
         }
+      }
+    },
+    "targetCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "tool", "includes", "exec", "classdump", "lines", "files", "na", "mismatches"],
+      "properties": {
+        "target": { "type": "string" },
+        "tool": { "type": "string", "description": "e.g. 'jacoco 0.8.12'." },
+        "includes": { "type": "array", "items": { "type": "string" }, "description": "JaCoCo class patterns measured." },
+        "excludes": { "type": "array", "items": { "type": "string" }, "description": "Class patterns left out even when included (test code)." },
+        "exec": { "type": "string", "description": "Every dump of the run merged (boots, cases, teardowns), relative to results.json's folder." },
+        "classdump": { "type": "array", "items": { "type": "string" }, "description": "The class-dump folder of each server boot: the bytes that ran." },
+        "lines": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "covered"],
+          "properties": { "total": { "type": "integer", "minimum": 0 }, "covered": { "type": "integer", "minimum": 0 } },
+          "description": "Lines with code vs lines the run executed, mixin sources excluded."
+        },
+        "files": {
+          "type": "object",
+          "description": "'package/File.java' → its lines with code and the ones the run executed. Classes that never loaded come from the deployed jars, so they show as not run instead of missing.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["lines", "covered"],
+            "properties": {
+              "lines": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+              "covered": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
+            }
+          }
+        },
+        "na": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Sources of @Mixin classes: their bodies run inside the classes they target, so their coverage can't be attributed — shown as n/a, never as uncovered."
+        },
+        "mismatches": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Classes whose execution data didn't match the bytes reported against: their hits were lost (should be empty; a false red otherwise)."
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step", "status", "ms"],
+      "properties": {
+        "step": { "type": "string", "description": "'<index>:<verb>', or '<index>.<seq>:<kind>' for a macro's own step." },
+        "status": { "type": "string", "enum": ["pass", "fail", "error", "skip"] },
+        "ms": { "type": "number", "minimum": 0 },
+        "started_at": { "type": "string", "description": "ISO-8601." },
+        "detail": { "type": "string" },
+        "skip_reason": { "type": "string" },
+        "parent": { "type": "string", "description": "The macro step a macro's own step belongs to." },
+        "depth": { "type": "integer", "minimum": 0, "description": "`run` nesting inside the macro: 0 = the macro the step started." },
+        "kind": { "type": "string", "description": "A macro step's kind (command, wait, waitfor, expect, run, say, pause), or 'macro' on the step that runs one." },
+        "text": { "type": "string", "description": "The step as it ran, placeholders filled; on a macro step, the macro with its bound values." },
+        "where": { "type": "string", "description": "'file:line' of a macro step." },
+        "expected": { "type": "string", "description": "A check as a person reads it, e.g. 'Bob is told \"…\" within 5 s'." },
+        "actual": { "type": "string", "description": "What the check's window held." },
+        "who": { "type": "string" },
+        "told": {
+          "type": "array",
+          "description": "The evidence window: every message `who` was told after the step's command mark, as the agent reported it.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["seq", "text"],
+            "properties": { "seq": { "type": "integer" }, "text": { "type": "string" } }
+          }
+        },
+        "window_ms": { "type": "number" },
+        "closed_by": { "type": "string", "enum": ["match", "timeout"] },
+        "hint": { "type": "string", "enum": ["pass", "fail"], "description": "The agent's own reading of the check: compared, never the verdict." },
+        "agent_status": { "type": "string", "description": "How the agent says the step ended: ok, carriedOn, failed, observed, stopped." }
       }
     }
   }

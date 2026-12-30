@@ -68,6 +68,13 @@ export interface PaperProvisionOptions {
    * sets it from `provision.shareRuntime` / `--no-share`.
    */
   shareRuntime?: boolean;
+  /**
+   * Extra JVM options for the server process, after the heap defaults (`-Xms1G -Xmx2G`) and before the jar or `@args`
+   * file — e.g. the JaCoCo `-javaagent:` coverage capture (spec/50 §4.3). A target's `jvmArgs` (mc-test.yml) land here.
+   */
+  jvmArgs?: string[];
+  /** Extra environment for the server process (e.g. `MCTEST_MACROS`, the folders `/macro` reads). */
+  env?: Record<string, string>;
 }
 
 interface PaperBuild {
@@ -242,10 +249,11 @@ export async function provisionPaper(opts: PaperProvisionOptions): Promise<Provi
   const proc = spawnFromLaunch({
     kind: "jar",
     java: opts.javaPath ?? "java",
-    jvmArgs: ["-Xms1G", "-Xmx2G"],
+    jvmArgs: ["-Xms1G", "-Xmx2G", ...(opts.jvmArgs ?? [])],
     jar,
     programArgs: ["nogui"],
     cwd: opts.instanceDir,
+    ...(opts.env && Object.keys(opts.env).length ? { env: opts.env } : {}),
   });
 
   try {
