@@ -61,6 +61,7 @@ protocol.
 /agents/server-fabric         server-mod truth agent for a Fabric/Quilt SERVER (Yarn-mapped)
 /agents/server-forge          server-mod truth agent for a Forge SERVER (Mojmap; F5 — built, boots a real Forge server, mod.loaded green)
 /agents/server-neoforge       server-mod truth agent for a NeoForge SERVER (Mojmap; F5 — built, boots a real NeoForge server, mod.loaded green)
+/agents/hotswap               -javaagent for `mc-test dev` hot swap (loader-neutral; not an MCTP agent)
 /examples/regions             canonical sample test + "regions" SUT in all forms (plugin + fabric/forge/neoforge client mods)
 /tests                        suites authored against the framework
 mc-test.yml                   the environment matrix (per-target loader/mc/driver/world/plugins/mods)
@@ -80,7 +81,8 @@ mc-test.yml                   the environment matrix (per-target loader/mc/drive
 | `docs/AUTHORING.md` | writing a `.mctest.yml`; parameterizing it | Step verbs, selectors, capabilities, and the §4–§5 authoring surface: `matrix:`/`bind:`/`coverage:`/`anchors:`, the `expect:`/`except:` invariant DSL, the vacuity + dead-dimension lints, and `mc-test validate`'s lab controls. |
 | `docs/EVENTS.md` | consuming a run live | The `--events` NDJSON stream: the seven event types, field spellings, and the contracts a consumer relies on (case ids match `results.json`, `run-start` carries the declared universe). |
 | `docs/MACROS.md` | changing `/macro` or its menu; writing a project's manual test guide | The bench macro command (`/m`), the `.macro` file format, what counts as a failed step, recording, the macro menu + `/macro edit`, and the test-guide rules + `GuideCheck`. A human convenience next to `/actor`, not a test path. |
-| `docs/DEV_SESSIONS.md` | iterating on a plugin/mod; changing `packages/runner/src/dev` | `mc-test dev`: a server and client kept running between checks, what restarts when, how a reset is verified and what it can't see. |
+| `docs/DEV_SESSIONS.md` | iterating on a plugin/mod; changing `packages/runner/src/dev` | `mc-test dev`: a server and client kept running between checks, what restarts or hot-swaps when, how a reset is verified and what it can't see, the `dev_*` MCP tools. |
+| `docs/FAST_ITERATION.md` | starting or restructuring a plugin/mod so edits load without a restart | Guidance only: the startup layer, replaceable logic, cleanup of timers, caches and saved data. |
 | `docs/CI.md` | wiring a consuming project's CI; hosting the report | `mc-test init-ci` scaffolder + the reusable workflow (`.github/workflows/mc-test-ci.yml`) and its inputs; report publishing (artifact + GitHub Pages). |
 | `docs/UPGRADING.md` | a consumer is moving between mc-test versions | Per-mode update procedure, the forward-compat promise, and per-release behavior changes (e.g. the file-cleanup workspace GC). |
 

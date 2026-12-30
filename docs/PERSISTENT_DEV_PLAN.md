@@ -1,6 +1,6 @@
 # Persistent Minecraft development sessions
 
-**Reviewed plan · December 29, 2026 · phases 1–3 built on `feat/dev-sessions`: see [DEV_SESSIONS.md](DEV_SESSIONS.md)**
+**Reviewed plan · December 29, 2026 · all phases built: see [DEV_SESSIONS.md](DEV_SESSIONS.md) and [FAST_ITERATION.md](FAST_ITERATION.md)**
 
 ## Decisions (December 29, 2026)
 
@@ -9,7 +9,7 @@
 | Where sessions run | On the Mac. Decided as "a new service" because the review wrongly said nothing started through `remote_run` could outlive its run (see the hosting gap). It can, so the session's own detached process is enough and Command Center is unchanged. Dedicated homeserver tools stay an option. |
 | Pilot | Paper first: `examples/regions` for the regression checks, then OreRegenerator-V2 (`paper-1.21.1`) as the real project. |
 | Uncommitted work on `main` | Run the gate, commit it in logical commits without pushing, then build this plan on its own branch. |
-| Scope | Phases 1–3, then stop with timings. The owner decides from those whether phases 4 and 5 are built. |
+| Scope | Phases 1–3, then stop with timings. The owner decides from those whether phases 4 and 5 are built. *December 30:* build phases 4, 5 and 6. |
 
 Assumptions, open to change: HotSwap (if built) uses a standard JVM, so adding a field means a restart. The `dev_*` tools are an MCP server over a matching `mc-test dev` command. Sessions expire after 30 idle minutes. Phase 6 becomes a guidance doc, not mc-test code.
 
@@ -131,6 +131,27 @@ A successful replacement leaves existing instances and static values in place. A
 
 **Acceptance** — Change a damage multiplier from 2 to 3.5. At level 10, prove the same controlled hit changes from 20 to 35 before mitigation without restarting either process. Add a field and verify a restart occurs. Edit a startup-only method and verify a restart occurs even when the JVM would accept the bytecode.
 
+**Built** — `agents/hotswap` and `packages/runner/src/dev/hotswap/`, behind `dev.hotSwap`. Differences from the text above:
+compilation stays the project's own build (Gradle is incremental already), and a class is compared with what the JVM runs
+right before the swap and right after it.
+
+**Checks** — `tests/e2e/run-dev-hotswap.mjs --lane=live|restart|client|server|both`, `packages/runner/test/hotSwap.test.ts`,
+`HotSwapAgentTest`.
+
+**Measured December 30, 2026**, same VM, medians of 5 rounds with `measure-dev-session.mjs --hot-swap`: one edit per way and
+round, from saving it to the result of a check that only passes on it.
+
+| Case | Fresh run | Restart | Hot swap | Same check again, no edit |
+|---|---|---|---|---|
+| OreRegenerator-V2, a command's message | 9.9 s | 10.3 s | 2.7 s | 1.4 s |
+| Fixture plugin, an entity's name | 6.2 s | 6.2 s | 2.1 s | 1.5 s |
+
+The restart way restarted the server every round, the hot swap way never. No check failed or was skipped, and in the
+`live` lane the swapped session, a clean restart and an ordinary run agree. Of the 2.7 s, 0.8 s is the build and 0.2 s
+comparing and swapping. OreRegenerator-V2 showed two gaps the fixture didn't, both closed: ACF calls command methods by
+reflection, and a library shaded into the plugin's jar was also loaded elsewhere on the server. How many of a working day's edits
+qualify isn't measured.
+
 ### 5. Automate the choice and expose it to agents
 
 Use the compiled diff, target metadata and explicit project lifecycle rules. Start with a small allowlist of proven safe edits. A method-body diff alone cannot establish when that method runs. Report the chosen action, reason, loaded build, scenario outcome and timings. Allow a caller to force a clean run.
@@ -147,9 +168,25 @@ These proposed MCP tools would sit outside the MCTP wire contract.
 
 **Acceptance** — Exercise the decision table on Paper and a Fabric mod. Include a mixed edit, a failed build, an incompatible client and an unknown lifecycle. Never report a previous build's result as verification of a new edit.
 
+**Built** — `mc-test dev mcp`, thin wrappers over the commands with `--json`. The allowlist is a list of live events and
+callbacks (`Lifecycle.ts`); `dev.hotSwap.live` and `startup` are the project's own rules. `dev apply --restart` and
+`dev test --reset clean` force a clean run. How each row of the decision table is covered:
+
+| Row | Check |
+|---|---|
+| Damage formula, menu, command or event handler, entity constructor, player join | lane `live`: hot-swapped, same process, then the same from a clean boot and in an ordinary run |
+| Plugin enable, new field, config, mixed edit, unknown lifecycle | lane `restart`: restarted, with the reason |
+| Failed build, edit never built | lanes `restart` and `mcp`: no result |
+| Client mod, one mod on both sides, incompatible change | lanes `client` and `both` |
+| Mixin, registry, static initializer, new class, resource | `hotSwap.test.ts`: always a restart |
+
+World creation and client resource reloads have no shortcut: they restart.
+
 ### 6. Make new projects easier to change
 
 Keep registries, network channels, Mixins and listener registration in a stable startup layer. Delegate combat, abilities, menus, economy and match rules to replaceable implementations where useful. Define ownership and cleanup for scheduled work, caches and persistent data before replacing an implementation. Existing third-party mods can continue using the restart path.
+
+**Written** — [FAST_ITERATION.md](FAST_ITERATION.md).
 
 ## How to judge success
 

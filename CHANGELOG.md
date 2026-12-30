@@ -10,6 +10,20 @@ All notable changes to this project are recorded here. The format is based on
 
 ## [Unreleased]
 
+### 2026-12-30 — hot swap and MCP tools for dev sessions (`docs/PERSISTENT_DEV_PLAN.md` phases 4–6)
+- **`dev.hotSwap`** (target key, off by default): `dev apply` puts an edit into the running server and client when it can show
+  that the changed methods run again on a live event and not at startup. Anything else restarts, with the reason. Needs
+  `agents/hotswap` built. See "Hot swap" in `docs/DEV_SESSIONS.md`.
+- **`mc-test dev mcp`**: ten `dev_*` tools for an agent, over the same commands. New commands `dev inspect` and
+  `dev screenshot`, `dev logs --since-change`, `dev apply --restart`, and `--json` on every command.
+- **Changed**: `dev test` also refuses when a source file is newer than the build the session runs, not only when the jar is.
+  `dev.sources` says which files count.
+- **Fixed**: on a busy machine `dev apply` could miss that the new build's plugin failed to load, because the server's log had
+  not reached the disk yet. Check: `devSession.test.ts`.
+- **CLI**: `--flag=value` works everywhere, for values that start with `-`.
+- **`docs/FAST_ITERATION.md`**: how to lay out a plugin or mod so that most edits don't need a restart.
+- Checks: `tests/e2e/run-dev-hotswap.mjs`, `hotSwap.test.ts`, `devMcp.test.ts`, `HotSwapAgentTest`.
+
 ### 2026-12-30 — dev sessions on modded targets
 - **Checked**: `mc-test dev` on Fabric, NeoForge and Forge servers and rendered clients (`tests/e2e/run-dev-modded.mjs`,
   `run-dev-restart.mjs --lane=client --loader=…`). What that turned up is fixed below.
