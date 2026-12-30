@@ -2,7 +2,8 @@
 /**
  * Phase 2 of docs/PERSISTENT_DEV_PLAN.md on a real server: an edit restarts only the side whose
  * jar changed, the result is checked on the new build, and a failed build is never reported as
- * verified. `--lane=server` (Paper, headless) or `--lane=client` (Fabric client on Paper).
+ * verified. `--lane=server` (Paper, headless) or `--lane=client` (a rendered client on Paper;
+ * `--loader=fabric|neoforge|forge`, default fabric).
  * Prereqs: tests/e2e/dev/harness.mjs.
  */
 import { CLIENT_GUI, REGIONS, lane, runLane, sha256 } from "./dev/harness.mjs";
@@ -12,7 +13,8 @@ const EDITED = "Region loaded (edited): ";
 const client = process.argv.includes("--lane=client");
 const loaded = (status, side) => status.artifacts.find((a) => a.side === side && a.kind === "sut").loaded;
 
-await runLane(lane(client ? "dev-restart-client" : "dev-restart-server", { client }), async (s) => {
+const loader = process.argv.find((a) => a.startsWith("--loader="))?.slice(9) ?? "fabric";
+await runLane(client ? lane(`dev-restart-client-${loader}`, { client, loader }) : lane("dev-restart-server"), async (s) => {
   const file = client ? CLIENT_GUI : REGIONS;
   const [source, jar, side] = client ? [s.modSource, s.modJar, "client"] : [s.pluginSource, s.pluginJar, "server"];
   if (!s.expect("start", s.start(), 0)) return;
@@ -34,7 +36,11 @@ await runLane(lane(client ? "dev-restart-client" : "dev-restart-server", { clien
     s.expect("a plugin edit restarts the server only", s.dev("apply"), 0, "Restarted server:");
     const third = s.status();
     s.check("the client process survived and rejoined", third.client.pid === after.client.pid && third.client.inWorld, JSON.stringify(third.client));
-    s.expect("the check passes on the surviving client, without another restart", s.test(s.variant(file, OLD, EDITED)), 0, "known state — in-place");
+    // The example mod remembers the regions it created for as long as its client runs.
+    const again = s.variant(file, OLD, EDITED);
+    s.expect("the surviving client still remembers the first check's region", s.test(again), 1, "the client kept running");
+    s.expect("a check that doesn't depend on that passes, without another restart", s.test(s.variant(again, "Sanctuary", "Haven")), 0, "known state — in-place");
+    s.expect("a clean reset restarts the client too", s.test(again, "--reset", "clean"), 0, "known state — clean-restart");
     return;
   }
   s.expect("nothing changed, nothing restarts", s.dev("apply"), 0, "Nothing restarted");

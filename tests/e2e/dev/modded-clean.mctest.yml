@@ -1,0 +1,5 @@
+# Passes only on the first build of the fixture mod, with no note left by another check.
+name: dev-modded-clean
+steps:
+  - assertPluginState: { query: "dev.notes", expect: { equals: 0 }, requires: { pluginState: true } }
+  - assertPluginState: { query: "dev.build", expect: { equals: "one" }, requires: { pluginState: true } }

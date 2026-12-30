@@ -1,0 +1,7 @@
+modLoader = "lowcodefml"
+loaderVersion = "[1,)"
+license = "MIT"
+[[mods]]
+modId = "devfixture"
+version = "1.0.0"
+displayName = "Dev session fixture"

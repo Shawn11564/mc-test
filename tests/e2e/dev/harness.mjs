@@ -6,13 +6,14 @@
  *   npm run build
  *   (cd agents && ./gradlew :core:publishToMavenLocal :server-bukkit:jar)
  *   (cd gradle-plugin && ./gradlew publishToMavenLocal)
- *   client lane: (cd agents/client-fabric && ./gradlew build)
+ *   client lanes: (cd agents/client-<loader> && ./gradlew build)
+ *   modded-server lanes: (cd agents/server-<loader> && ./gradlew build)
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 const CLI = "packages/runner/dist/cli.js";
 export const REGIONS = "examples/regions/regions.mctest.yml";
@@ -42,24 +43,42 @@ export async function until(what, condition, timeoutMs) {
 }
 export const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
-/** One lane: `name` is its session, its scratch dir and its label. */
-export function lane(name, { client = false, mc = client ? "1.21.1" : "1.20.4" } = {}) {
+const LOADERS = {
+  paper: { mc: "1.20.4" },
+  fabric: { mc: "1.21.1", loaderVersion: "0.19.3" },
+  neoforge: { mc: "1.21.1", loaderVersion: "21.1.234" },
+  forge: { mc: "1.20.1", loaderVersion: "47.3.39" },
+};
+const FABRIC_API = { modrinth: { project: "fabric-api", loader: "fabric", gameVersion: "1.21.1" }, as: "fabric-api.jar" };
+
+/**
+ * One lane: `name` is its session, its scratch dir and its label. A `client` lane renders that
+ * loader's client. `modded` puts the fixture mod (dev/server-mod) on that loader's own server, and
+ * on the client if there is one; otherwise the server is Paper with the regions plugin.
+ */
+export function lane(name, { client = false, loader = client ? "fabric" : "paper", modded = false, driver, mc = LOADERS[loader].mc } = {}) {
   const dir = join(".mc-test", "dev-e2e", name);
   rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
   mkdirSync(dir, { recursive: true });
-  for (const part of ["plugin", "plugin-gradle", ...(client ? ["mod-fabric"] : [])]) {
-    cpSync(join("examples/regions", part), join(dir, part), {
+  const modPart = `mod-${loader}`;
+  const parts = modded ? ["tests/e2e/dev/server-mod"] : ["plugin", "plugin-gradle", ...(client ? [modPart] : [])].map((p) => `examples/regions/${p}`);
+  for (const part of parts) {
+    cpSync(part, join(dir, basename(part)), {
       recursive: true,
       filter: (path) => !/[\\/](build|target|\.gradle|run|\.mc-test)$/.test(path),
     });
   }
   const pluginJar = `${dir}/plugin-gradle/build/libs/regions-plugin-gradle.jar`;
-  const modJar = `${dir}/mod-fabric/build/libs/openregions-fabric.jar`;
+  const modJar = modded ? `${dir}/server-mod/out/devfixture.jar` : `${dir}/${modPart}/build/libs/openregions-${loader}.jar`;
   const gradle = (part, task) => `bash -c "cd ${dir.replaceAll("\\", "/")}/${part} && bash ./gradlew -q ${task}"`;
   const buildPlugin = gradle("plugin-gradle", "jar");
-  const buildMod = gradle("mod-fabric", "build");
-  const build = client ? `${buildPlugin} && ${buildMod}` : buildPlugin;
+  const buildMod = gradle(modPart, "build");
+  const build = modded ? `node tests/e2e/dev/server-mod/build.mjs ${dir}/server-mod ${modJar}`.replaceAll("\\", "/") : client ? `${buildPlugin} && ${buildMod}` : buildPlugin;
   const matrix = join(dir, "matrix.yml");
+  const mods = [{ path: modJar, as: "sut.jar" }, ...(loader === "fabric" && modded ? [FABRIC_API] : [])];
+  const probes = modded
+    ? [{ query: "dev.notes" }]
+    : [{ query: "regions.count", plugin: "OpenRegions" }, { query: "regions.active", plugin: "OpenRegions" }];
   // JSON is YAML.
   writeFileSync(
     matrix,
@@ -69,15 +88,16 @@ export function lane(name, { client = false, mc = client ? "1.21.1" : "1.20.4" }
       targets: [
         {
           id: name,
-          loader: client ? "fabric" : "paper",
+          loader,
           mc,
-          driver: client ? "inprocess" : "headless",
-          server: { paper: { project: "paper", version: mc, build: "latest" } },
+          ...(LOADERS[loader].loaderVersion ? { loaderVersion: LOADERS[loader].loaderVersion } : {}),
+          driver: driver ?? (client ? "inprocess" : modded ? "server" : "headless"),
           ops: ["Tester"],
-          plugins: [{ path: pluginJar, as: "regions.jar" }],
-          ...(client ? { mods: [{ path: modJar, as: "regions-client.jar" }], display: "xvfb" } : {}),
-          agents: [...(client ? ["client-fabric"] : []), "server-bukkit"],
-          dev: { build, probes: [{ query: "regions.count", plugin: "OpenRegions" }, { query: "regions.active", plugin: "OpenRegions" }] },
+          ...(modded ? {} : { server: { paper: { project: "paper", version: mc, build: "latest" } }, plugins: [{ path: pluginJar, as: "regions.jar" }] }),
+          ...(modded || client ? { mods } : {}),
+          ...(client ? { display: "xvfb", ...(modded ? { clientMods: mods } : {}) } : {}),
+          agents: [...(client ? [`client-${loader}`] : []), modded ? `server-${loader}` : "server-bukkit"],
+          dev: { build, probes, ...(modded ? { reset: [{ fixture: "dev.clearNotes" }] } : {}) },
         },
       ],
     }),
@@ -87,7 +107,11 @@ export function lane(name, { client = false, mc = client ? "1.21.1" : "1.20.4" }
   const started = Date.now();
   const dev = (...args) => {
     const t = Date.now();
-    const r = spawnSync(process.execPath, [CLI, "dev", ...args, "--session", name], { encoding: "utf8", maxBuffer: 64 << 20 });
+    const r = spawnSync(process.execPath, [CLI, "dev", ...args, "--session", name], {
+      encoding: "utf8",
+      maxBuffer: 64 << 20,
+      env: { ...process.env, MC_TEST_RENDERED_LOADERS: "forge,neoforge" },
+    });
     return { exit: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`, ms: Date.now() - t };
   };
   const self = {
@@ -97,7 +121,9 @@ export function lane(name, { client = false, mc = client ? "1.21.1" : "1.20.4" }
     modJar,
     dev,
     pluginSource: `${dir}/plugin/src/main/java/com/example/openregions/OpenRegionsPlugin.java`,
-    modSource: `${dir}/mod-fabric/src/client/java/com/example/openregions/client/RegionsListScreen.java`,
+    modSource: modded
+      ? `${dir}/server-mod/src/devfixture/DevFixture.java`
+      : `${dir}/${modPart}/src/${loader === "fabric" ? "client" : "main"}/java/com/example/openregions/client/RegionsListScreen.java`,
     build: () => {
       const r = spawnSync(build, { shell: true, encoding: "utf8" });
       if (r.status !== 0) throw new Error(`fixture build failed:\n${r.stdout}${r.stderr}`);
@@ -128,7 +154,8 @@ export function lane(name, { client = false, mc = client ? "1.21.1" : "1.20.4" }
     /** Expect an exit code and texts from one `dev` call. */
     expect: (label, r, exit, ...includes) => {
       const missing = includes.filter((text) => !r.out.includes(text));
-      return self.check(`${label} (${(r.ms / 1000).toFixed(1)}s)`, r.exit === exit && !missing.length, `exit ${r.exit}, expected ${exit}; missing ${JSON.stringify(missing)}\n${r.out}`);
+      const skipped = /SKIPPED(?!.*\[fakePlayers\])/.test(r.out); // a skip exits 0 without checking; 1.20.4 has no fake players
+      return self.check(`${label} (${(r.ms / 1000).toFixed(1)}s)`, r.exit === exit && !missing.length && !skipped, `${skipped ? "a check was SKIPPED; " : ""}exit ${r.exit}, expected ${exit}; missing ${JSON.stringify(missing)}\n${r.out}`);
     },
     finish: () => {
       if (existsSync(join(".mc-test", "dev", name, "session.json"))) dev("stop", "--force");

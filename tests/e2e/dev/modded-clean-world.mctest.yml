@@ -1,0 +1,10 @@
+# clean-world.mctest.yml for a server without the regions plugin.
+name: dev-modded-clean-world
+requires: { command: true }
+steps:
+  - join: { username: Tester }
+  - command: "clear @s minecraft:diamond 0" # 0 = count, don't remove
+  - waitForChat: { contains: "No items were found", timeoutMs: 5000 }
+  - wait: 1500 # an entity shows up a moment after its chunk does
+  - command: "execute unless entity @e[type=minecraft:armor_stand] run say DEV_NO_STANDS"
+  - waitForChat: { contains: "DEV_NO_STANDS", timeoutMs: 5000 }
