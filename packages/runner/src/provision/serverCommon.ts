@@ -409,8 +409,12 @@ export async function bootServer(
     child.once("exit", (code) => {
       if (!expected && proc === child) for (const listener of [...exitListeners]) listener(code);
     });
+    const stream = logStream;
     try {
-      return (await waitForReady(child, logStream, onLog, opts.bootTimeoutMs, opts.agentPorts, opts.modOpts ?? {})).modLoad;
+      const { modLoad } = await waitForReady(child, stream, onLog, opts.bootTimeoutMs, opts.agentPorts, opts.modOpts ?? {});
+      // The boot's lines are on disk once a later write is: whoever looks for errors in the file finds them.
+      await new Promise((res) => stream.write("", res));
+      return modLoad;
     } catch (err) {
       expected = true;
       await stopServer(child).catch(() => false);
