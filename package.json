@@ -8,9 +8,13 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w @mc-test/protocol && npm run build -w @mc-test/driver-headless && npm run build -w @mc-test/driver-inprocess && npm run build -w @mc-test/driver-pixel && npm run build -w @mc-test/runner",
+    "build": "npm run build -w @mc-test/port-lease && npm run build -w @mc-test/protocol && npm run build -w @mc-test/driver-headless && npm run build -w @mc-test/driver-inprocess && npm run build -w @mc-test/driver-pixel && npm run build -w @mc-test/runner",
     "test": "npm run test --workspaces --if-present",
-    "typecheck": "npm run typecheck --workspaces --if-present"
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test:exploration": "vitest run packages/runner/test/breadth-first.test.ts packages/runner/test/player-exploration.test.ts packages/runner/test/exploration-artifacts.test.ts",
+    "test:exploration:e2e": "node tests/e2e/run-player-exploration.mjs",
+    "test:exploration:connected": "node tests/e2e/run-connected-factions.mjs",
+    "test:coverage:reset": "node tests/e2e/run-coverage-reset.mjs"
   },
   "engines": {
     "node": ">=22"

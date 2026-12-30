@@ -13,6 +13,8 @@
  * spawner is injectable so the wiring is testable without an X server.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { leasePort, type PortLease } from "@mc-test/port-lease";
 
 /** The display backends a rendered client can run under. */
 export type DisplayBackend = "xvfb" | "desktop";
@@ -59,9 +61,29 @@ export function selectDisplay(opts: {
 }
 
 /** Build the `Xvfb` argv for a managed virtual display. `-displayfd 1` makes
- *  Xvfb pick/confirm a free display and print its number to stdout when ready. */
-export function xvfbArgs(display: string, width: number, height: number): string[] {
-  return [display, "-screen", "0", `${width}x${height}x24`, "-nolisten", "tcp", "-displayfd", "1"];
+ *  Xvfb pick/confirm a free display and print its number to stdout when ready.
+ *  `fbdir` makes Xvfb keep its screen in a memory-mapped file (`Xvfb_screen0`, XWD
+ *  format) in that directory — what `FrameRecorder` reads to film the client. */
+export function xvfbArgs(display: string | undefined, width: number, height: number, fbdir?: string): string[] {
+  return [
+    ...(display ? [display] : []),
+    "-screen", "0", `${width}x${height}x24`,
+    ...(fbdir ? ["-fbdir", fbdir] : []),
+    "-nolisten", "tcp", "-displayfd", "1",
+  ];
+}
+
+/**
+ * Is this ambient display really the user's desktop under WSL? WSLg exports
+ * `DISPLAY=:0` (and `WAYLAND_DISPLAY`) into every WSL shell, and a window opened on
+ * it appears on the Windows desktop. The `xvfb` backend promises an off-screen
+ * client, so a WSLg display must never be reused for it: a managed Xvfb is started
+ * instead. Pure, so the rule is testable without WSL.
+ */
+export function isWslgDisplay(env: { WSL_DISTRO_NAME?: string; WAYLAND_DISPLAY?: string; DISPLAY?: string }, wslgMounted: boolean): boolean {
+  if (!env.DISPLAY) return false;
+  const underWsl = Boolean(env.WSL_DISTRO_NAME) || wslgMounted;
+  return underWsl && (wslgMounted || Boolean(env.WAYLAND_DISPLAY));
 }
 
 /** A started display: the env overlay to merge into the client + a teardown. */
@@ -69,6 +91,11 @@ export interface DisplaySession {
   choice: DisplayChoice;
   env: Record<string, string>;
   stop: () => Promise<void>;
+  /**
+   * The screen's framebuffer file (XWD), when a managed Xvfb was started with
+   * `fbdir`. Absent for a reused or desktop display: those can't be filmed.
+   */
+  framebufferFile?: string;
 }
 
 /** Spawner shape (injectable). Returns the child + a promise of its ready DISPLAY. */
@@ -89,6 +116,14 @@ export async function startDisplay(opts: {
   height?: number;
   /** Ambient display (defaults to `process.env.DISPLAY`); reused when set. */
   existingDisplay?: string | undefined;
+  /**
+   * Keep the managed Xvfb's screen in a file in this directory, so it can be
+   * filmed (`DisplaySession.framebufferFile`). Forces a managed display: an
+   * ambient one isn't ours to film.
+   */
+  fbdir?: string;
+  /** Is the ambient display WSLg's? Defaults to probing `/mnt/wslg` and the env. */
+  wslg?: boolean;
   /** Injected Xvfb spawner (defaults to a real `Xvfb` child). */
   spawn?: XvfbSpawner;
 }): Promise<DisplaySession> {
@@ -103,29 +138,54 @@ export async function startDisplay(opts: {
   }
 
   const ambient = opts.existingDisplay ?? process.env.DISPLAY;
-  if (ambient) {
+  const wslg =
+    opts.wslg ??
+    (opts.platform === "linux" &&
+      isWslgDisplay(
+        { ...process.env, ...(ambient !== undefined ? { DISPLAY: ambient } : {}) },
+        existsSync("/mnt/wslg"),
+      ));
+  if (ambient && wslg) {
+    console.warn(`[mc-test] DISPLAY ${ambient} is WSLg's (it shows windows on the Windows desktop); starting a private Xvfb instead.`);
+  }
+  if (ambient && !wslg && !opts.fbdir) {
     // Reuse the display already provided (xvfb-run wraps us / a desktop X exists).
     const env = { DISPLAY: ambient, LIBGL_ALWAYS_SOFTWARE: "1" };
     return { choice: { ...choice, display: ambient, env }, env, stop: async () => {} };
   }
 
   const spawner = opts.spawn ?? defaultXvfbSpawner;
-  const display = choice.display ?? DEFAULT_XVFB_DISPLAY;
+  // Reserve a number while Xvfb starts. Explicit numbers also avoid WSLg's socket
+  // directory confusing Xvfb's automatic displayfd scan starting at display zero.
+  let reservation: PortLease | undefined;
+  let display = opts.display;
+  if (!display) {
+    let from = 30000;
+    for (;;) {
+      reservation = await leasePort({ from, to: 30999 });
+      const number = reservation.port - 29900;
+      if (!existsSync(`/tmp/.X${number}-lock`) && !existsSync(`/tmp/.X11-unix/X${number}`)) { display = `:${number}`; break; }
+      from = reservation.port + 1; reservation.release();
+    }
+  }
   try {
-    const { child, ready } = spawner(xvfbArgs(display, opts.width ?? 1280, opts.height ?? 720));
+    const { child, ready } = spawner(xvfbArgs(display, opts.width ?? 1280, opts.height ?? 720, opts.fbdir));
     const num = await ready;
     const resolved = num.startsWith(":") ? num : `:${num}`;
     const env = { DISPLAY: resolved, LIBGL_ALWAYS_SOFTWARE: "1" };
     return {
       choice: { ...choice, display: resolved, env },
       env,
+      ...(opts.fbdir ? { framebufferFile: `${opts.fbdir.replace(/\/+$/, "")}/Xvfb_screen0` } : {}),
       stop: async () =>
         new Promise<void>((resolve) => {
-          child.once("exit", () => resolve());
+          child.once("exit", () => { reservation?.release(); resolve(); });
           child.kill();
         }),
     };
   } catch (err) {
+    reservation?.release();
+    if (opts.platform === "linux") throw new Error(`Unable to start the virtual client display: ${String(err)}`);
     // Xvfb isn't available — e.g. a desktop OS that has no Xvfb binary (Windows/macOS), or a Linux
     // box that lacks it. Rather than failing the boot with `spawn Xvfb ENOENT`, fall back to rendering
     // on the native desktop display. (Selection still honors the explicit `xvfb` pref per its contract;
@@ -142,17 +202,21 @@ const defaultXvfbSpawner: XvfbSpawner = (args) => {
   const child = spawn("Xvfb", args, { stdio: ["ignore", "pipe", "pipe"] });
   const ready = new Promise<string>((resolve, reject) => {
     let buf = "";
+    let errors = "";
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`Xvfb readiness timeout: ${errors}`)); }, 10000);
+    child.stderr?.on("data", (chunk: Buffer) => { errors = (errors + chunk.toString()).slice(-4000); });
     const onData = (chunk: Buffer): void => {
       buf += chunk.toString();
       const m = /(\d+)/.exec(buf.trim());
       if (m && m[1]) {
         child.stdout?.off("data", onData);
+        clearTimeout(timer);
         resolve(m[1]);
       }
     };
     child.stdout?.on("data", onData);
-    child.once("error", reject);
-    child.once("exit", (code) => reject(new Error(`Xvfb exited before ready (code ${code ?? "?"})`)));
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("exit", (code) => { clearTimeout(timer); reject(new Error(`Xvfb exited before ready (code ${code ?? "?"}): ${errors}`)); });
   });
   return { child, ready };
 };

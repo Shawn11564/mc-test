@@ -111,5 +111,18 @@ describe("buildClientLaunch", () => {
     expect(args).not.toContain("-DFabricMcEmu=net.minecraft.client.main.Main");
     // Still no Microsoft session token.
     expect(args.join(" ")).not.toMatch(/sessionToken|msa|microsoft/i);
+    // No window size asked for: the profile's own args, vanilla's default size.
+    expect(args).not.toContain("--width");
+  });
+
+  it("passes an explicit window size to a modular loader's game args too (spec/53: film at a known size)", () => {
+    const modular: ResolvedClient = {
+      ...fakeClient("linux"),
+      loader: "neoforge",
+      mainClass: "cpw.mods.bootstraplauncher.BootstrapLauncher",
+      launchProfile: { jvmArgs: [], gameArgs: ["--launchTarget", "forgeclient"] },
+    };
+    const { args } = buildClientLaunch({ client: modular, display: xvfb, windowSize: "1280x720" });
+    expect(args.slice(-4)).toEqual(["--width", "1280", "--height", "720"]);
   });
 });

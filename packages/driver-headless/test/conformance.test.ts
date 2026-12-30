@@ -31,6 +31,8 @@ const ADVERTISED = new Set<string>([
   "world.leave",
   "world.sendChat",
   "world.runCommand",
+  "world.suggestCommands",
+  "world.getPlayerView",
   "world.waitForChat",
   "screen.get",
   "screen.listElements",

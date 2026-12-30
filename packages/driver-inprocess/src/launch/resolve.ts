@@ -135,7 +135,20 @@ export function isNativesClassifier(classifier: string | undefined): boolean {
   return !!classifier && /^natives-/.test(classifier);
 }
 
-/** True if a `natives-…` classifier targets THIS os (and, if it pins an arch, this arch). */
+/** Node's arch name for the arch spellings a natives classifier or a caller may use. */
+function normalArch(arch: string): string {
+  if (arch === "aarch64") return "arm64";
+  if (arch === "amd64" || arch === "x86_64") return "x64";
+  return arch;
+}
+
+/**
+ * True if a `natives-…` classifier targets THIS os and arch. A classifier with no
+ * arch (`natives-linux`, `natives-windows`, `natives-macos`) holds x86-64 libraries
+ * (LWJGL's own convention), so it matches on x64 only: on arm64 it would extract
+ * x86-64 `.so`/`.dylib`/`.dll` files that the JVM cannot load (or, flattened into
+ * one natives dir, overwrite the arm64 ones of the same name).
+ */
 export function nativesMatch(classifier: string, os: MojangOs, arch: string): boolean {
   // Mojang uses `macos` in classifiers but `osx` in rule os.name.
   const osTokens = os === "osx" ? ["macos", "osx"] : [os];
@@ -144,14 +157,46 @@ export function nativesMatch(classifier: string, os: MojangOs, arch: string): bo
   const cOs = m[1] ?? "";
   const cArch = m[2];
   if (!osTokens.includes(cOs)) return false;
-  if (!cArch) return true;
-  const a = arch === "arm64" ? ["arm64", "aarch64"] : arch === "x64" ? ["x64", "amd64", "x86_64"] : [arch];
-  return a.includes(cArch);
+  const want = normalArch(arch);
+  if (!cArch) return want === "x64";
+  return normalArch(cArch) === want;
+}
+
+/** Maven Central, where LWJGL publishes every natives classifier (Mojang mirrors only some). */
+export const MAVEN_CENTRAL = "https://repo1.maven.org/maven2/";
+
+/**
+ * The arm64 natives a version JSON leaves out. Mojang ships no `natives-linux-arm64`
+ * LWJGL jars (1.21.1 has macOS and Windows arm64 only), so on an arm64 host each
+ * modern `org.lwjgl:<module>:<ver>:natives-<os>` library without an arm64 sibling
+ * gets LWJGL's own `natives-<os>-arm64` of the same version from Maven Central.
+ * This is what Fabric Loom's `ArmNativesLibraryProcessor` does for `runClient`.
+ */
+export function armNativesFallback(version: VersionJson, os: MojangOs, arch: string): ResolvedArtifact[] {
+  if (normalArch(arch) !== "arm64") return [];
+  const osName = os === "osx" ? "macos" : os;
+  const present = new Set<string>();
+  for (const lib of version.libraries) {
+    if (ruleAllows(lib.rules, os)) present.add(lib.name);
+  }
+  const out: ResolvedArtifact[] = [];
+  for (const lib of version.libraries) {
+    if (!ruleAllows(lib.rules, os)) continue;
+    const coord = safeParse(lib.name);
+    if (!coord || coord.group !== "org.lwjgl" || coord.classifier !== `natives-${osName}`) continue;
+    const armName = `${coord.group}:${coord.artifact}:${coord.version}:natives-${osName}-arm64`;
+    if (present.has(armName)) continue;
+    const arm = parseMaven(armName);
+    out.push({ path: mavenPath(arm), url: mavenUrl(MAVEN_CENTRAL, arm) });
+    present.add(armName);
+  }
+  return out;
 }
 
 /**
  * Split a version JSON's libraries into the classpath jars and the natives jars
- * (to be extracted into the natives dir), filtered for the target OS/arch. Handles
+ * (to be extracted into the natives dir), filtered for the target OS/arch, plus
+ * the arm64 natives the JSON lacks (`armNativesFallback`). Handles
  * both the modern style (each native is its own `:natives-<os>` library entry with
  * a `downloads.artifact`) and the legacy style (a `natives` map + `classifiers`).
  */
@@ -180,9 +225,11 @@ export function selectLibraries(
     }
 
     // Legacy: a `natives` map → a classifier key in `downloads.classifiers`.
+    // (`${arch}` there is the JVM's bitness, 32/64, not its instruction set. These
+    // legacy natives are x86 only; arm64 hosts are not served by them.)
     const nativeKey = lib.natives?.[os] ?? lib.natives?.[os === "osx" ? "macos" : os];
     if (nativeKey) {
-      const key = nativeKey.replace("${arch}", arch === "arm64" ? "64" : "64");
+      const key = nativeKey.replace("${arch}", "64");
       const cls = lib.downloads?.classifiers?.[key] ?? lib.downloads?.classifiers?.[nativeKey];
       if (cls?.url && cls.path) natives.push(toArtifact(cls));
     }
@@ -193,6 +240,7 @@ export function selectLibraries(
     }
   }
 
+  natives.push(...armNativesFallback(version, os, arch));
   return { classpath, natives };
 }
 

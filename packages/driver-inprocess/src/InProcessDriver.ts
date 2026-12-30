@@ -22,7 +22,11 @@ import {
 import { buildClientLaunch } from "./launch/ClientLauncher.js";
 import { provisionClient, type ProvisionOptions } from "./launch/ClientProvisioner.js";
 import type { ResolvedClient } from "./launch/ClientLauncher.js";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { mkdir, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { leasePort, type PortLease } from "@mc-test/port-lease";
 
 /** The shape `opts.spawn` (and the real spawner) must satisfy. */
 export interface SpawnedClient {
@@ -56,6 +60,7 @@ export interface SpawnContext {
 
 /** Options for an in-process (rendered-client) launch. */
 export interface InProcessLaunchOptions {
+  username?: string;
   mc?: string;
   loader?: string;
   mods?: string[];
@@ -72,6 +77,12 @@ export interface InProcessLaunchOptions {
   javaPath?: string;
   /** Skip the (large) asset download — resolution-only (tests / dry runs). */
   downloadAssets?: boolean;
+  /**
+   * Keep the client filmable: on the Xvfb path, start a managed display whose
+   * screen lives in a file (`framebufferFile`), so `FrameRecorder` can record it
+   * (commandcenter spec/53). Ignored on a desktop display.
+   */
+  filmable?: boolean;
   onLog?: (line: string) => void;
   /**
    * The MCTP port the launched client agent should bind (passed via
@@ -92,20 +103,6 @@ export interface InProcessLaunchOptions {
 /** Regex that learns the client agent port from its readiness line. */
 const MCTP_LISTENING = /MCTP listening on :(\d+)/;
 
-/** Allocate a free loopback TCP port (OS-assigned) for the client agent to bind. */
-async function findFreePort(): Promise<number> {
-  const net = await import("node:net");
-  return new Promise<number>((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
 const DEFAULT_MC = "1.21.1";
 const DEFAULT_LOADER = "fabric";
 
@@ -120,6 +117,7 @@ function parseSize(windowSize: string | undefined): { width: number; height: num
  * `stop()` to tear the client (and any managed display) down.
  */
 export class InProcessDriver {
+  private portLease: PortLease | null = null;
   private readonly opts: InProcessLaunchOptions;
   private spawned: SpawnedClient | null = null;
   private display: DisplaySession | null = null;
@@ -134,26 +132,36 @@ export class InProcessDriver {
    * offline auth), learn its agent port, and return the agent ws url.
    */
   async start(): Promise<{ url: string }> {
+    if (this.spawned || this.display) throw new Error("Client already started");
+    try {
     const platform = process.platform;
     const log = this.opts.onLog ?? (() => {});
     const { width, height } = parseSize(this.opts.windowSize);
+    const root = resolve(this.opts.workDir ?? join(tmpdir(), "mc-test-clients"));
+    await mkdir(root, { recursive: true });
 
     // 1) Display: managed Xvfb (Linux, no ambient DISPLAY) / reuse / desktop.
+    //    A filmable client gets a managed Xvfb whose screen is a file it can be filmed from.
+    const fbdir = this.opts.filmable && platform === "linux" ? await mkdtemp(join(root, "screen-")) : undefined;
     const startDisplaySession = this.opts.startDisplaySession ?? startDisplay;
     this.display = await startDisplaySession({
       platform,
       ...(this.opts.display ? { pref: this.opts.display } : {}),
       width,
       height,
+      ...(fbdir ? { fbdir } : {}),
     });
 
     // 2) Allocate a per-instance MCTP port (unless one was pinned) so parallel
     //    in-process targets never collide on the agent's fixed default.
-    const agentPort = this.opts.agentPort ?? (await findFreePort());
+    this.portLease = await leasePort(this.opts.agentPort === undefined ? {} : { from: this.opts.agentPort, to: this.opts.agentPort });
+    const agentPort = this.portLease.port;
+    const gameDir = await mkdtemp(join(root, "client-"));
 
     // 3) Provision: download MC + Fabric, stage the SUT mods + client agent jar.
     const provision = this.opts.provision ?? provisionClient;
     const client = await provision({
+      gameDir,
       mc: this.opts.mc ?? DEFAULT_MC,
       loader: this.opts.loader ?? DEFAULT_LOADER,
       mods: this.opts.mods ?? [],
@@ -169,6 +177,7 @@ export class InProcessDriver {
 
     // 4) Build the real launch (offline identity + display env + agent port).
     const launch = buildClientLaunch({
+      identity: offlineIdentity(this.opts.username ?? "Tester"),
       client,
       display: this.display.choice,
       agentPort,
@@ -184,6 +193,10 @@ export class InProcessDriver {
     });
     this.url = this.spawned.url;
     return { url: this.url };
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
   }
 
   /** The MCTP endpoint URL (valid after `start`). */
@@ -191,19 +204,42 @@ export class InProcessDriver {
     return this.url;
   }
 
+  /** The client's screen as an XWD file, when it can be filmed (`filmable` on a managed Xvfb). */
+  get framebufferFile(): string | undefined {
+    return this.display?.framebufferFile;
+  }
+
   /** Tear down the rendered client (and its agent), then the managed display. */
   async stop(): Promise<void> {
-    if (this.spawned) {
-      const spawned = this.spawned;
-      this.spawned = null;
-      await spawned.stop();
-    }
-    if (this.display) {
-      const display = this.display;
-      this.display = null;
-      await display.stop();
+    try {
+      if (this.spawned) {
+        const spawned = this.spawned;
+        this.spawned = null;
+        await spawned.stop();
+      }
+    } finally {
+      try {
+        if (this.display) {
+          const display = this.display;
+          this.display = null;
+          await display.stop();
+        }
+      } finally {
+        this.portLease?.release();
+        this.portLease = null;
+        this.url = "";
+      }
     }
   }
+}
+
+/** Vanilla's offline UUID algorithm; each launched player has a distinct stable identity. */
+function offlineIdentity(username: string): { username: string; uuid: string } {
+  if (!/^[A-Za-z0-9_]{1,16}$/.test(username)) throw new Error(`Invalid offline username: ${username}`);
+  const bytes = createHash("md5").update(`OfflinePlayer:${username}`).digest();
+  bytes[6] = (bytes[6]! & 0x0f) | 0x30;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  return { username, uuid: bytes.toString("hex") };
 }
 
 /**
@@ -212,23 +248,33 @@ export class InProcessDriver {
  * resolve to `ws://127.0.0.1:PORT/mctp`. Fails fast if the client exits or the
  * readiness budget elapses. Unit tests inject `opts.spawn` instead.
  */
-async function defaultSpawn(launch: ClientLaunch, ctx: SpawnContext): Promise<SpawnedClient> {
+export async function defaultSpawn(launch: ClientLaunch, ctx: SpawnContext): Promise<SpawnedClient> {
   const { spawn } = await import("node:child_process");
   const { createWriteStream } = await import("node:fs");
+  const env: NodeJS.ProcessEnv = { ...process.env, ...launch.env };
+  // A client on an Xvfb must not find WSLg's Wayland socket either: GLFW could open its window
+  // there, which is the Windows desktop (commandcenter spec/53 P1).
+  if (launch.env["DISPLAY"]) delete env["WAYLAND_DISPLAY"];
   const child = spawn(launch.command, launch.args, {
-    env: { ...process.env, ...launch.env },
+    ...(ctx.gameDir ? { cwd: ctx.gameDir } : {}),
+    env,
     stdio: ["ignore", "pipe", "pipe"],
   });
 
   const logStream = ctx.logFile ? createWriteStream(ctx.logFile, { flags: "a" }) : null;
   const onLog = ctx.onLog ?? (() => {});
   const timeoutMs = ctx.readyTimeoutMs ?? 180_000;
+  const forward = (chunk: Buffer): void => { logStream?.write(chunk); };
+  child.stdout?.on("data", forward);
+  child.stderr?.on("data", forward);
 
   // Record the exact launch invocation at the top of the client log — invaluable when a modular
   // (Forge/NeoForge) BootstrapLauncher boot fails on classpath/module-path layout.
   logStream?.write(`=== mc-test client launch ===\n${launch.command} \\\n  ${launch.args.join(" \\\n  ")}\n=== end launch ===\n`);
 
-  const port = await new Promise<number>((resolve, reject) => {
+  let port: number;
+  try {
+  port = await new Promise<number>((resolve, reject) => {
     let buffer = "";
     let settled = false;
     const finish = (fn: () => void): void => {
@@ -241,7 +287,6 @@ async function defaultSpawn(launch: ClientLaunch, ctx: SpawnContext): Promise<Sp
     };
     const onData = (chunk: Buffer): void => {
       const text = chunk.toString();
-      logStream?.write(text);
       buffer += text;
       const m = MCTP_LISTENING.exec(buffer);
       if (m && m[1]) finish(() => resolve(Number(m[1])));
@@ -258,6 +303,10 @@ async function defaultSpawn(launch: ClientLaunch, ctx: SpawnContext): Promise<Sp
     );
     onLog(`launched rendered client: ${launch.command} (pid ${child.pid ?? "?"})`);
   });
+  } catch (error) {
+    await stopClientProcess(child, logStream, onLog, ctx.gameDir);
+    throw error;
+  }
 
   return {
     url: `ws://127.0.0.1:${port}/mctp`,

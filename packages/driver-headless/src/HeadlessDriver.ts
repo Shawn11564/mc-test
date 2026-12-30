@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
 import { createBot, type Bot } from "mineflayer";
+import { createRequire } from "node:module";
 import {
   MCTP_ERROR_CODES,
   PROTOCOL_VERSION,
@@ -168,6 +169,26 @@ export class HeadlessDriver {
       case "world.runCommand":
         runCommand(this.requireBot(), String(params["command"] ?? ""));
         return { ok: true, screenChanged: false };
+      case "world.suggestCommands": {
+        const prefix = String(params["prefix"] ?? "").replace(/^\//, "");
+        if (/[\r\n]/.test(prefix) || prefix.length > 512) {
+          throw new McptError(MCTP_ERROR_CODES.INVALID_PARAMS, "invalidParams", "Invalid command prefix");
+        }
+        const matches = await this.requireBot().tabComplete(`/${prefix}`);
+        const start = prefix.lastIndexOf(" ") + 1;
+        // Mineflayer's typings describe legacy string matches; Brigadier sends {match, tooltip?}.
+        const texts = (matches as unknown[]).map((m) => typeof m === "string" ? m : (m as { match?: string }).match).filter((m): m is string => typeof m === "string");
+        return { ok: true, commands: [...new Set(texts.map((m) => prefix.slice(0, start) + m.replace(/^\//, "")))].sort() };
+      }
+      case "world.getPlayerView": {
+        const bot = this.requireBot();
+        const p = bot.entity.position;
+        return {
+          ok: true, position: { x: p.x, y: p.y, z: p.z },
+          inventory: bot.inventory.items().map((i) => ({ type: i.name, count: i.count })),
+          chat: this.chat.map((c) => ({ seq: c.seq, text: c.plain })),
+        };
+      }
       case "world.waitForChat":
         return this.worldWaitForChat(params);
       case "world.useBlock":
@@ -267,6 +288,7 @@ export class HeadlessDriver {
     const joinTimeoutMs = Number(params["joinTimeoutMs"] ?? 60000);
 
     const bot = createBot({ host, port, username, version: this.mcVersion, auth: "offline" });
+    trackStateId(bot);
     this.bot = bot;
     bot.on("messagestr", (msg: string) => {
       this.chat.push({ seq: this.chatSeq++, plain: msg });
@@ -509,11 +531,23 @@ export class HeadlessDriver {
     }
     const target = matches[0]!;
     const beforeId = (bot.currentWindow as { id?: number } | null)?.id ?? null;
-    try {
-      await bot.clickWindow(target.slot, 0, 0);
-    } catch {
-      // GUI "button" clicks are cancelled server-side and frequently reject the
-      // transaction in Mineflayer; the click packet was still delivered.
+    // A vanilla double-click (AbstractContainerScreen): press 1 sends PICKUP; press 2 sends PICKUP
+    // again once the server's resync has emptied the cursor (always, on a low-latency link); the
+    // release of press 2 sends PICKUP_ALL (mode 6, Bukkit ClickType.DOUBLE_CLICK).
+    const modes = params["clickType"] === "double" ? [0, 0, 6] : [0];
+    for (const mode of modes) {
+      if (mode === 6) {
+        // Mineflayer's clickWindow asserts "unimplemented" for mode 6 before it writes anything,
+        // so send the PICKUP_ALL packet directly (no slot changes: the cursor is empty).
+        writePickupAll(bot, target.slot);
+        continue;
+      }
+      try {
+        await bot.clickWindow(target.slot, 0, mode);
+      } catch {
+        // GUI "button" clicks are cancelled server-side and frequently reject the
+        // transaction in Mineflayer; the click packet was still delivered.
+      }
     }
     await sleep(80);
     const afterId = (bot.currentWindow as { id?: number } | null)?.id ?? null;
@@ -619,4 +653,44 @@ export class HeadlessDriver {
       error: { code, message, data: { reason, retryable, ...(details ?? {}) } },
     });
   }
+}
+
+/** Latest container state id the server sent each bot (what a vanilla client echoes in clicks). */
+const containerStateIds = new WeakMap<object, { id: number }>();
+
+function trackStateId(bot: Bot): { id: number } {
+  let tracked = containerStateIds.get(bot);
+  if (!tracked) {
+    const state = { id: -1 };
+    const listener = (packet: { stateId?: number }) => {
+      if (typeof packet.stateId === "number") state.id = packet.stateId;
+    };
+    bot._client.on("window_items", listener);
+    bot._client.on("set_slot", listener);
+    containerStateIds.set(bot, state);
+    tracked = state;
+  }
+  return tracked;
+}
+
+/** The PICKUP_ALL (mode 6) click a vanilla client sends on the release of a double-click. */
+function writePickupAll(bot: Bot, slot: number): void {
+  const window = (bot.currentWindow ?? bot.inventory) as { id: number };
+  bot._client.write("window_click", {
+    windowId: window.id,
+    stateId: trackStateId(bot).id,
+    slot,
+    mouseButton: 0,
+    mode: 6,
+    changedSlots: [],
+    // An empty slot in this protocol version's own shape (it changed in 1.20.5).
+    cursorItem: emptySlot(bot),
+  });
+}
+
+const requireCjs = createRequire(import.meta.url);
+
+function emptySlot(bot: Bot): unknown {
+  const Item = requireCjs("prismarine-item")((bot as unknown as { registry: unknown }).registry);
+  return Item.toNotch(null);
 }

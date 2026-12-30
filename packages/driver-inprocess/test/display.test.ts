@@ -4,7 +4,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { EventEmitter } from "node:events";
-import { selectDisplay, startDisplay, xvfbArgs, type XvfbSpawner } from "../src/launch/Display.js";
+import { isWslgDisplay, selectDisplay, startDisplay, xvfbArgs, type XvfbSpawner } from "../src/launch/Display.js";
 
 describe("selectDisplay", () => {
   it("renders natively (desktop) on win32 and darwin", () => {
@@ -43,6 +43,23 @@ describe("xvfbArgs", () => {
     const args = xvfbArgs(":99", 1280, 720);
     expect(args).toEqual([":99", "-screen", "0", "1280x720x24", "-nolisten", "tcp", "-displayfd", "1"]);
   });
+
+  it("keeps the screen in a file with -fbdir when asked (the recorder's source)", () => {
+    expect(xvfbArgs(":40", 854, 480, "/tmp/s")).toEqual([":40", "-screen", "0", "854x480x24", "-fbdir", "/tmp/s", "-nolisten", "tcp", "-displayfd", "1"]);
+  });
+});
+
+describe("isWslgDisplay", () => {
+  it("is WSLg when WSL exports a Wayland socket or /mnt/wslg exists", () => {
+    expect(isWslgDisplay({ DISPLAY: ":0", WSL_DISTRO_NAME: "Ubuntu", WAYLAND_DISPLAY: "wayland-0" }, false)).toBe(true);
+    expect(isWslgDisplay({ DISPLAY: ":0" }, true)).toBe(true);
+  });
+
+  it("is not WSLg on a plain Linux box, under xvfb-run, or with no DISPLAY", () => {
+    expect(isWslgDisplay({ DISPLAY: ":99" }, false)).toBe(false);
+    expect(isWslgDisplay({ DISPLAY: ":0", WAYLAND_DISPLAY: "wayland-0" }, false)).toBe(false); // a Linux desktop, not WSL
+    expect(isWslgDisplay({ WSL_DISTRO_NAME: "Ubuntu" }, true)).toBe(false);
+  });
 });
 
 /** A fake Xvfb child: `kill()` emits `exit` so `stop()` resolves. */
@@ -68,7 +85,7 @@ describe("startDisplay (lifecycle)", () => {
       spawned = true;
       return { child: fakeChild() as never, ready: Promise.resolve("0") };
     };
-    const session = await startDisplay({ platform: "linux", existingDisplay: ":7", spawn });
+    const session = await startDisplay({ platform: "linux", existingDisplay: ":7", wslg: false, spawn });
     expect(spawned).toBe(false); // ambient display reused, no Xvfb spawned
     expect(session.env["DISPLAY"]).toBe(":7");
     expect(session.env["LIBGL_ALWAYS_SOFTWARE"]).toBe("1");
@@ -82,10 +99,35 @@ describe("startDisplay (lifecycle)", () => {
       return { child: fakeChild() as never, ready: Promise.resolve("88") };
     };
     const session = await startDisplay({ platform: "linux", existingDisplay: undefined, spawn });
-    expect(sawArgs?.[0]).toBe(":99"); // default display passed to Xvfb
+    expect(sawArgs?.[0]).toMatch(/^:\d+$/); // a leased display number
     expect(session.env["DISPLAY"]).toBe(":88"); // learned from -displayfd
     expect(session.env["LIBGL_ALWAYS_SOFTWARE"]).toBe("1");
     await session.stop(); // kill() → exit → resolves
+  });
+
+  it("never reuses WSLg's display: that one shows the client on the Windows desktop (spec/53 P1)", async () => {
+    let sawArgs: string[] | undefined;
+    const spawn: XvfbSpawner = (args) => {
+      sawArgs = args;
+      return { child: fakeChild() as never, ready: Promise.resolve("31") };
+    };
+    const session = await startDisplay({ platform: "linux", existingDisplay: ":0", wslg: true, spawn });
+    expect(sawArgs).toBeDefined(); // a private Xvfb was started instead
+    expect(session.env["DISPLAY"]).toBe(":31");
+    await session.stop();
+  });
+
+  it("a filmable display is always a managed Xvfb with its screen in a file", async () => {
+    let sawArgs: string[] | undefined;
+    const spawn: XvfbSpawner = (args) => {
+      sawArgs = args;
+      return { child: fakeChild() as never, ready: Promise.resolve("32") };
+    };
+    // Even with an ambient (non-WSLg) display: that one isn't ours to film.
+    const session = await startDisplay({ platform: "linux", existingDisplay: ":7", wslg: false, fbdir: "/tmp/screen-x/", width: 854, height: 480, spawn });
+    expect(sawArgs).toEqual(expect.arrayContaining(["-fbdir", "/tmp/screen-x/", "854x480x24"]));
+    expect(session.framebufferFile).toBe("/tmp/screen-x/Xvfb_screen0");
+    await session.stop();
   });
 
   it("xvfb requested but Xvfb is unavailable (no ambient display) → falls back to the desktop display", async () => {

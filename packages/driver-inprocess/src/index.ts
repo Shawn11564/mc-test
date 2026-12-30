@@ -19,9 +19,22 @@ export {
   INPROCESS_AGENT_KIND,
 } from "./capabilities.js";
 export {
+  FrameRecorder,
+  decodeXwd,
+  encodePng,
+  encodeRecording,
+  ffconcatOf,
+  ffmpegArgs,
+  type FrameEntry,
+  type Recording,
+  type RecorderOptions,
+  type RgbFrame,
+} from "./launch/FrameRecorder.js";
+export {
   selectDisplay,
   startDisplay,
   xvfbArgs,
+  isWslgDisplay,
   type DisplayBackend,
   type DisplayChoice,
   type DisplaySession,

@@ -20,6 +20,7 @@ import type { Capabilities, CapabilityKey } from "@mc-test/protocol";
 export const HEADLESS_CAPABILITY_KEYS: CapabilityKey[] = [
   "chat",
   "command",
+  "playerDiscovery",
   "containerGui",
   "typeText",
   "pressKey",
@@ -30,6 +31,7 @@ export const HEADLESS_CAPABILITY_KEYS: CapabilityKey[] = [
 export const HEADLESS_CAPABILITIES: Capabilities = {
   chat: true,
   command: true,
+  playerDiscovery: true,
   containerGui: true,
   typeText: true,
   pressKey: true,

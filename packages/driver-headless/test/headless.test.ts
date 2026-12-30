@@ -109,7 +109,7 @@ describe("resolveSelector", () => {
 describe("advertised capabilities", () => {
   it("advertises exactly chat/command/containerGui/typeText/pressKey/worldInteraction", () => {
     expect([...HEADLESS_CAPABILITY_KEYS].sort()).toEqual(
-      ["chat", "command", "containerGui", "pressKey", "typeText", "worldInteraction"].sort(),
+      ["chat", "command", "playerDiscovery", "containerGui", "pressKey", "typeText", "worldInteraction"].sort(),
     );
     for (const denied of ["screenshot", "clientScreens", "worldTruth", "pluginState", "fixtures"]) {
       expect(HEADLESS_CAPABILITY_KEYS).not.toContain(denied);
@@ -168,7 +168,7 @@ describe("MCTP conformance (no boot)", () => {
     const v = validate(RESULT_SCHEMAS["session.describe"], { jsonrpc: "2.0", id: res.id, result: res.result });
     expect(v.ok, JSON.stringify(v.errors)).toBe(true);
     expect((res.result as { capabilities: string[] }).capabilities.sort()).toEqual(
-      ["chat", "command", "containerGui", "pressKey", "typeText", "worldInteraction"].sort(),
+      ["chat", "command", "playerDiscovery", "containerGui", "pressKey", "typeText", "worldInteraction"].sort(),
     );
   });
 

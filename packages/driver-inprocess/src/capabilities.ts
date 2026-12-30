@@ -16,6 +16,8 @@ import type { Capabilities, CapabilityKey } from "@mc-test/protocol";
 export const INPROCESS_CAPABILITY_KEYS: CapabilityKey[] = [
   "chat",
   "command",
+  "playerDiscovery",
+  "worldInteraction",
   "containerGui",
   "clientScreens",
   "typeText",
@@ -41,6 +43,8 @@ export const INPROCESS_CAPABILITY_KEYS: CapabilityKey[] = [
 export const INPROCESS_CAPABILITIES: Capabilities = {
   chat: true,
   command: true,
+  playerDiscovery: true,
+  worldInteraction: true,
   containerGui: true,
   clientScreens: true,
   typeText: true,

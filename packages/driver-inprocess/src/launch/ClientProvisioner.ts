@@ -12,8 +12,9 @@
  * rewritten each launch. `fetchImpl` is injectable so resolution is testable
  * without the network.
  */
-import { createWriteStream, existsSync, mkdirSync, readdirSync, rmSync, copyFileSync, readFileSync, writeFileSync, statSync } from "node:fs";
-import { dirname, join, basename } from "node:path";
+import { createWriteStream, existsSync, mkdirSync, readdirSync, rmSync, copyFileSync, readFileSync, writeFileSync, statSync, renameSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { dirname, join, basename, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -124,7 +125,9 @@ function defaultCacheDir(): string {
 }
 
 async function fetchJson<T>(f: typeof fetch, url: string): Promise<T> {
-  const res = await f(url, { redirect: "follow" });
+  let res: Response;
+  try { res = await f(url, { redirect: "follow" }); }
+  catch (error) { throw new Error(`FETCH_FAILED: ${url}: ${String(error)}`, { cause: error }); }
   if (!res.ok) throw new Error(`FETCH_FAILED: HTTP ${res.status} for ${url}`);
   return (await res.json()) as T;
 }
@@ -166,20 +169,39 @@ export async function provisionClient(opts: ProvisionOptions): Promise<ResolvedC
   const platform = opts.platform ?? process.platform;
   const arch = opts.arch ?? process.arch;
   const loader = (opts.loader ?? "fabric").toLowerCase();
-  const cacheDir = opts.cacheDir ?? defaultCacheDir();
+  const cacheDir = resolve(opts.cacheDir ?? defaultCacheDir());
   const librariesDir = join(cacheDir, "libraries");
   const assetsDir = join(cacheDir, "assets");
   const versionDir = join(cacheDir, "versions", opts.mc);
-  const nativesDir = join(cacheDir, "natives", `${opts.mc}-${mojangOs(platform)}-${arch}`);
+  // Native libraries are mapped into the running JVM. Re-extracting into a shared
+  // cache truncates those files (SIGSEGV on Linux, EBUSY on Windows).
+  const instanceDir = resolve(opts.gameDir ?? join(opts.workDir ?? join(tmpdir(), "mc-test-clients"), `${loader}-${opts.mc}`));
+  opts = { ...opts, gameDir: instanceDir };
+  const nativesDir = join(instanceDir, "natives");
   const javaPath = opts.javaPath ?? "java";
   const sep = platform === "win32" ? ";" : ":";
   const os = mojangOs(platform);
 
   // 1) Vanilla: manifest → version JSON → client jar + libraries + asset index.
-  log(`Resolving Minecraft ${opts.mc} from the Mojang manifest…`);
-  const manifest = await fetchJson<VersionManifest>(f, VERSION_MANIFEST_URL);
-  const versionEntry = pickVersion(manifest, opts.mc);
-  const version = await fetchJson<VersionJson>(f, versionEntry.url);
+  log(`Resolving Minecraft ${opts.mc} (cached metadata when available)…`);
+  const metadataPath = join(versionDir, "minecraft.version.json");
+  const installedMetadata = join(versionDir, `${opts.mc}.json`);
+  let version: VersionJson;
+  if (existsSync(metadataPath) || existsSync(installedMetadata)) {
+    version = JSON.parse(readFileSync(existsSync(metadataPath) ? metadataPath : installedMetadata, "utf8")) as VersionJson;
+    if (version.id !== opts.mc || !version.downloads?.client?.url) throw new Error(`Invalid cached Minecraft metadata: ${versionDir}`);
+  } else {
+    const manifest = await fetchJson<VersionManifest>(f, VERSION_MANIFEST_URL);
+    const versionEntry = pickVersion(manifest, opts.mc);
+    version = await fetchJson<VersionJson>(f, versionEntry.url);
+  }
+  if (!existsSync(metadataPath)) {
+    mkdirSync(versionDir, { recursive: true });
+    const temporary = `${metadataPath}.${randomUUID()}.part`;
+    writeFileSync(temporary, JSON.stringify(version));
+    try { renameSync(temporary, metadataPath); }
+    finally { rmSync(temporary, { force: true }); }
+  }
   const client = clientJar(version);
   const clientJarPath = join(versionDir, "client.jar");
 
@@ -604,20 +626,42 @@ export function mutedOptionsTxt(existing: string | null): string {
 }
 
 /**
+ * The options an automated client always runs with, whatever a previous run left:
+ * it never pauses when it loses focus, and it skips the first-run tutorial toasts
+ * and onboarding screens, which would otherwise sit over the GUI in every
+ * screenshot and recording (commandcenter spec/53). Pure.
+ */
+export const AUTOMATED_CLIENT_OPTIONS: Record<string, string> = {
+  pauseOnLostFocus: "false",
+  tutorialStep: "none",
+  joinedFirstServer: "true",
+  onboardAccessibility: "false",
+  skipMultiplayerWarning: "true",
+};
+
+export function automatedOptionsTxt(existing: string | null): string {
+  const keys = Object.keys(AUTOMATED_CLIENT_OPTIONS);
+  const kept = (existing ?? "").split(/\r?\n/).filter((line) => line && !keys.some((k) => line.startsWith(`${k}:`)));
+  return kept.concat(keys.map((k) => `${k}:${AUTOMATED_CLIENT_OPTIONS[k]}`)).join("\n") + "\n";
+}
+
+/**
  * Write the muted `options.txt` into the instance game dir. The instance is
  * mc-test's own (per-loader, per-version, under the work dir), never the user's
  * launcher profile, so persisting the mute here silences no one's real game.
  * `MC_TEST_CLIENT_SOUND=1` opts back in for a human deliberately listening.
  */
 function stageMutedAudio(gameDir: string, log: (l: string) => void): void {
-  if (process.env["MC_TEST_CLIENT_SOUND"] === "1") {
-    log("MC_TEST_CLIENT_SOUND=1 — leaving client audio audible.");
-    return;
-  }
   mkdirSync(gameDir, { recursive: true });
   const path = join(gameDir, "options.txt");
   const existing = existsSync(path) ? readFileSync(path, "utf8") : null;
-  writeFileSync(path, mutedOptionsTxt(existing));
+    const active = automatedOptionsTxt(existing);
+    if (process.env["MC_TEST_CLIENT_SOUND"] === "1") {
+      writeFileSync(path, active);
+      log("MC_TEST_CLIENT_SOUND=1 — leaving client audio audible.");
+      return;
+    }
+    writeFileSync(path, mutedOptionsTxt(active));
   log("Muted client audio (options.txt soundCategory_master:0.0).");
 }
 

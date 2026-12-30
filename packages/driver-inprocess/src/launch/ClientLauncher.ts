@@ -141,6 +141,12 @@ export function buildClientLaunch(input: BuildLaunchInput): {
       ...substituteArgs(client.launchProfile.jvmArgs, identity),
     ];
     const game = substituteArgs(client.launchProfile.gameArgs, identity);
+    // An explicit window size reaches Minecraft's own Main through the loader's game args (the
+    // installer profile carries none, so the client otherwise opens at vanilla's 854x480).
+    if (input.windowSize) {
+      const [w, h] = input.windowSize.split("x");
+      game.push("--width", w ?? "1280", "--height", h ?? "720");
+    }
     return { command: client.javaPath, args: [...jvm, client.mainClass, ...game], env };
   }
 

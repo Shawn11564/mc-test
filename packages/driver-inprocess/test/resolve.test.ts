@@ -3,8 +3,12 @@
  * filtering, natives selection, maven-coord → url, asset object layout). No
  * network — every function takes parsed JSON.
  */
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, it, expect } from "vitest";
 import {
+  armNativesFallback,
+  nativesMatch,
   pickVersion,
   ruleAllows,
   parseMaven,
@@ -96,6 +100,71 @@ describe("selectLibraries", () => {
     const { classpath, natives } = selectLibraries(version, "win32", "x64");
     expect(classpath.map((a) => a.url)).toEqual(["https://libs/lib.jar"]);
     expect(natives.map((a) => a.url)).toEqual(["https://libs/nat-win.jar"]);
+  });
+});
+
+describe("nativesMatch", () => {
+  it("an arch-less classifier is x86-64 only", () => {
+    expect(nativesMatch("natives-linux", "linux", "x64")).toBe(true);
+    expect(nativesMatch("natives-linux", "linux", "arm64")).toBe(false);
+    expect(nativesMatch("natives-macos", "osx", "arm64")).toBe(false);
+    expect(nativesMatch("natives-windows", "windows", "arm64")).toBe(false);
+  });
+  it("an arch-pinned classifier matches its arch under any spelling", () => {
+    expect(nativesMatch("natives-linux-arm64", "linux", "arm64")).toBe(true);
+    expect(nativesMatch("natives-linux-arm64", "linux", "aarch64")).toBe(true);
+    expect(nativesMatch("natives-macos-arm64", "osx", "arm64")).toBe(true);
+    expect(nativesMatch("natives-windows-arm64", "windows", "x64")).toBe(false);
+    expect(nativesMatch("natives-windows-x86", "windows", "x64")).toBe(false);
+  });
+});
+
+/**
+ * Mojang's real 1.21.1 version JSON (piston-meta, fetched 2026-12-09). It lists LWJGL 3.3.3 natives for
+ * linux (x86-64 only), macos, macos-arm64, windows, windows-arm64 and windows-x86.
+ */
+describe("selectLibraries on the real 1.21.1 version JSON", () => {
+  const real = JSON.parse(
+    readFileSync(fileURLToPath(new URL("./fixtures/minecraft-1.21.1.version.json", import.meta.url)), "utf8"),
+  ) as VersionJson;
+  const classifiers = (natives: { path: string }[]) =>
+    natives.map((n) => /-(natives-[a-z0-9-]+)\.jar$/.exec(n.path)?.[1] ?? n.path);
+  const LWJGL_MODULES = 8; // lwjgl, -freetype, -glfw, -jemalloc, -openal, -opengl, -stb, -tinyfd
+
+  it("linux x64: the plain natives-linux jars from Mojang", () => {
+    const { natives } = selectLibraries(real, "linux", "x64");
+    expect(natives).toHaveLength(LWJGL_MODULES);
+    expect(new Set(classifiers(natives))).toEqual(new Set(["natives-linux"]));
+    expect(natives.every((n) => n.url.startsWith("https://libraries.minecraft.net/"))).toBe(true);
+  });
+
+  it("linux arm64: LWJGL's natives-linux-arm64 from Maven Central, never the x86-64 jars", () => {
+    const { natives } = selectLibraries(real, "linux", "arm64");
+    expect(natives).toHaveLength(LWJGL_MODULES);
+    expect(new Set(classifiers(natives))).toEqual(new Set(["natives-linux-arm64"]));
+    expect(natives.map((n) => n.url)).toContain(
+      "https://repo1.maven.org/maven2/org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3-natives-linux-arm64.jar",
+    );
+    expect(armNativesFallback(real, "linux", "x64")).toEqual([]);
+  });
+
+  it("macos arm64: Mojang's natives-macos-arm64 only (no x86-64 natives-macos to overwrite them)", () => {
+    const { natives } = selectLibraries(real, "darwin", "arm64");
+    expect(natives).toHaveLength(LWJGL_MODULES);
+    expect(new Set(classifiers(natives))).toEqual(new Set(["natives-macos-arm64"]));
+    expect(natives.every((n) => n.url.startsWith("https://libraries.minecraft.net/"))).toBe(true);
+  });
+
+  it("windows x64: the plain natives-windows jars only", () => {
+    const { natives } = selectLibraries(real, "win32", "x64");
+    expect(natives).toHaveLength(LWJGL_MODULES);
+    expect(new Set(classifiers(natives))).toEqual(new Set(["natives-windows"]));
+  });
+
+  it("the classpath is the same on every arch (natives never land on it)", () => {
+    const cp = (p: NodeJS.Platform, a: string) => selectLibraries(real, p, a).classpath.map((l) => l.path);
+    expect(cp("linux", "arm64")).toEqual(cp("linux", "x64"));
+    expect(cp("linux", "x64").some((p) => p.includes("natives-"))).toBe(false);
   });
 });
 

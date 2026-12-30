@@ -302,6 +302,24 @@ The shared core dispatches each MCTP method to a **loader-specific mapping** of 
   - The pinned loader version comes from the target's `loaderVersion` (`ENVIRONMENTS.md`): optional for Fabric/Quilt (else newest stable for `mc`), **required** for Forge/NeoForge to run the modular installer launch.
 - **Forge/NeoForge live boot is opt-in (honest-skip by default).** Actually running the loader installer + booting a forge/neoforge client requires a GL-capable host, so it is **CI-gated** like F3's Fabric rendered-green: by **default** a forge/neoforge `inprocess` target **honest-SKIPS** with reason `UNSUPPORTED_TARGET` (never a crash, never a false green), and runs for real **only** when opted in via **`MC_TEST_RENDERED_LOADERS=<loader>`** (comma-separated, e.g. `forge,neoforge`) on a capable runner. (Before F4 this surfaced as a `UNSUPPORTED_LOADER` **RED** failure — a false red — now corrected to an honest SKIP.)
 - **Rendering surface**: a GPU or **Xvfb** (Linux headless) or a desktop CI runner (Windows/macOS). `Display.ts` selects the backend (Linux→`xvfb` with `LIBGL_ALWAYS_SOFTWARE=1` for Mesa/llvmpipe, win32/macOS→`desktop`, explicit pref wins) and runs a real `startDisplay` lifecycle (reuse an ambient `DISPLAY`, else spawn a managed Xvfb learned via `-displayfd`; desktop is a no-op). `Dockerfile.rendered` (pinned `eclipse-temurin:21-jdk` + Node + Xvfb + Mesa) is the reproducible headless-rendering image.
+- **Off-screen under WSL (commandcenter spec/53).** WSL exports WSLg's `DISPLAY=:0` and `WAYLAND_DISPLAY`, and a window
+  opened there appears on the Windows desktop. The `xvfb` backend promised an off-screen client, so `startDisplay`
+  never reuses a WSLg display (`isWslgDisplay`: under WSL with `/mnt/wslg` or a Wayland socket): it starts a private
+  Xvfb instead, and the client's environment loses `WAYLAND_DISPLAY` whenever it has a `DISPLAY`. A NeoForge client
+  with a real mod renders under llvmpipe this way in ~40 s; WSL's own Node 18 runs the runner.
+- **Filming a case (`--video [fps]`, spec/53).** A client launched with `filmable` gets a managed Xvfb started with
+  `-fbdir`, so its screen is a memory-mapped XWD file (`DisplaySession.framebufferFile`). `launch/FrameRecorder.ts`
+  samples it at a fixed rate (default 4 fps), PNG-encodes each new frame (zlib, no native dependency; an unchanged
+  screen isn't written twice), and writes `video/frames.json` (each frame's wall-clock time, the same clock as
+  `--events`) and `video/frames.ffconcat` (each frame's real duration). With `ffmpeg` on PATH or `MC_TEST_FFMPEG`, the
+  runner also writes `video/video.mp4` (H.264, yuv420p, faststart); without it the list is encoded elsewhere (Command
+  Center uses Windows' ffmpeg). The game's render thread is never touched: no MCTP round trip per frame. The video (or
+  `frames.json`) is added to the case's evidence; recording never changes a verdict.
+- **Window size and player name.** A target's `windowSize` (`WIDTHxHEIGHT`) reaches Forge/NeoForge too (as
+  `--width/--height` game args; before, only Fabric got it, so modular clients opened at 854x480), and `clientName`
+  sets the offline player (default `Tester`). The per-instance `options.txt` always pins `pauseOnLostFocus:false` and
+  skips the first-run tutorial toasts and onboarding screens (`automatedOptionsTxt`), which otherwise sit over the GUI
+  in every screenshot.
 - The agent opens its MCTP WS on a per-instance port and logs **`MCTP listening on :PORT`** to the client log; `InProcessDriver.start()` **scrapes** that line to learn the port and dials `ws://<bindHost>:PORT`. `start()` wires display → provision → launch → spawn → scrape → ws url; `stop()` tears down client then display.
 
 ### 2.5 Known limits / what it CANNOT do
@@ -634,3 +652,5 @@ Plus standard JSON-RPC `-32700`, `-32600`, `-32601`, `-32602`.
 **Canonical probe / fixture names (regions example):** plugin-state query `regions.exists` (args `{ name: "TestRegion" }`, per `PROTOCOL.md` §7.5); fixture `regions.createRegion` (args `{ name: "TestRegion" }`); testId `regions:entry:TestRegion`, `regions:list`. (Earlier drafts used `regions.seed.TestRegion` / array args / dotted testIds — superseded by the `PROTOCOL.md` spellings.)
 
 **Paths referenced:** `/packages/driver-headless`, `/packages/driver-inprocess`, `/packages/driver-pixel`, `/packages/runner`, `/packages/protocol`, `/agents/core`, `/agents/client-fabric`, `/agents/client-forge`, `/agents/client-neoforge`, `/agents/server-bukkit`, `/agents/server-fabric`, `/agents/server-forge`, `/agents/server-neoforge`, `examples/regions/regions.modloaded.mctest.yml`, `mc-test.yml`.
+
+The headless and NeoForge 1.21.1 rendered drivers expose `playerDiscovery`: player-scoped command completions and position/inventory/sequenced-chat snapshots over MCTP. `mc-test crawl` uses these for automated exploration and fresh-message checks. Rendered clients have separate game directories, offline identities and leased endpoints. The NeoForge bridge additionally exposes inventory slots/lore, normal packet-based menu clicks and `worldInteraction`; other rendered bridges negotiate their own live grants. See PLAYER_EXPLORATION.md for the two-client Xvfb acceptance check and MapFactions workflows.
