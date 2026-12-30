@@ -297,8 +297,10 @@ public final class Names implements ClientBridge {
         waitFor(120000L, () -> client.getOverlay() == null && client.currentScreen != null || client.world != null);
         ServerInfo info = new ServerInfo(username, host + ":" + port, ServerInfo.ServerType.OTHER);
         ServerAddress address = new ServerAddress(host, port);
-        runOnClient(() -> ConnectScreen.connect(
-                new TitleScreen(), client, address, info, false, null));
+        runOnClient(() -> {
+            ConnectScreen.connect(new TitleScreen(), client, address, info, false, null);
+            forgetChat();
+        });
         // world.join must mean "joined AND ready". ConnectScreen.connect only INITIATES the connection.
         // Until client.player exists, a command is silently dropped; and until the terrain screen has
         // closed itself, it takes any screen opened meanwhile (e.g. by /or) down with it.
@@ -326,6 +328,16 @@ public final class Names implements ClientBridge {
             }
         }
         return true;
+    }
+
+    /**
+     * Forget earlier chat, right after a new connection starts: this process can outlive a check (a dev
+     * session), and a line from an earlier check must not satisfy {@code world.waitForChat} in the next.
+     */
+    private void forgetChat() {
+        synchronized (chatLog) {
+            chatLog.clear();
+        }
     }
 
     @Override

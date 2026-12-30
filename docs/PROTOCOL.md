@@ -1128,7 +1128,7 @@ Every step arrives exactly twice — start, then end — in order. A `waitfor`/`
 The canonical wait primitives are `world.waitForChat` (below) and `screen.waitForScreen` (§7.3): each blocks up to `timeoutMs` for a single matching occurrence and returns it. The server also pushes `event.*` notifications (§3.6) — `event.chat`, `event.screenChanged`, `event.log`, and `event.disconnected`. The opt-in `subscribe`/`unsubscribe` stream machinery is an **agent extension** (non-canon) for clients that prefer a continuous push stream over discrete awaits; it reuses the same `event.*` notification payloads.
 
 #### `world.waitForChat`  *(cap `chat`)*
-Blocks up to `timeoutMs` for the next chat line matching `filter`, then returns it. The single-primitive await twin of the `event.chat` stream — how the canonical test asserts "chat contains `Region loaded`" without polling. (Retry/verdict policy still lives in the runner, §9.4.)
+Blocks up to `timeoutMs` for the next chat line matching `filter`, then returns it. The single-primitive await twin of the `event.chat` stream — how the canonical test asserts "chat contains `Region loaded`" without polling. A line that arrived shortly before the call counts too; a rendered client forgets earlier lines at each `world.join`, because its process can outlive a check. (Retry/verdict policy still lives in the runner, §9.4.)
 ```json
 { "method": "world.waitForChat", "params": { "sessionId": "s_7f3c1a", "filter": { "contains": "Region", "channel": "system" }, "timeoutMs": 5000 } }
 ```
