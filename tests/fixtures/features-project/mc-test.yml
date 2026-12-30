@@ -1,0 +1,14 @@
+# The ticket desk on a real NeoForge server (tests/e2e/run-features.mjs): no SUT mod — the "SUT" is the macros in
+# macros/ — just mc-test's server agent, with the macros and coverage of the agent itself.
+version: 1
+provision:
+  eulaAccepted: true
+  bindHost: 127.0.0.1
+targets:
+  - id: neoforge-1.21.1
+    loader: neoforge
+    mc: "1.21.1"
+    loaderVersion: "21.1.234"
+    driver: server
+    agents: [server-neoforge]
+    macros: macros

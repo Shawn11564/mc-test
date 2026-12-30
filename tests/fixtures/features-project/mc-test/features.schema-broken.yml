@@ -1,0 +1,8 @@
+# Deliberately broken: not the features.yml shape (the schema rule). An expectation's state is proposed or
+# approved, nothing else; a file like this can't be checked any further.
+features:
+  - id: tickets.take
+    expectations:
+      - id: tickets.take.told
+        how: { macro: ticket.take, args: Bob }
+        state: maybe

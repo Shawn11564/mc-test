@@ -130,6 +130,7 @@ jobs:
         working-directory: .mc-test-engine
         run: |
           npm ci
+          npm run build -w @mc-test/port-lease
           npm run build -w @mc-test/protocol
           npm run build -w @mc-test/driver-headless
           npm run build -w @mc-test/driver-inprocess

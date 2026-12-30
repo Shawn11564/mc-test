@@ -1,0 +1,14 @@
+# The same desk, plus one macro that doesn't parse (the macro-file rule's broken case).
+
+macro desk.open
+  /say The ticket desk is open
+end
+
+macro ticket.take who
+  /tellraw {who} {"text":"Your ticket is #42."}
+  expect {who} told "Your ticket is #42"
+end
+
+macro ticket.broken who
+  expect {who} sometimes told "nothing"
+end

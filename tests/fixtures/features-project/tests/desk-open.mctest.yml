@@ -1,0 +1,5 @@
+# The desk opens: a plain test file, as an expectation's `how: { mctest }`.
+name: desk-open
+requires: { benchMacros: true }
+steps:
+  - macro: desk.open

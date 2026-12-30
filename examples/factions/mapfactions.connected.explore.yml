@@ -1,0 +1,158 @@
+# Run with scripts/run-mapfactions-exploration.mjs --connected on a Linux/Xvfb host.
+# Setup supplies a bank, a mapped listing, currency and deterministic positions.
+# The listed player actions use real client packets. Alice is an operator for teleport assistance.
+version: 1
+name: MapFactions connected player exploration
+backend: connected
+players: [Alice, Bob]
+roots: [faction, mapfactions]
+seed: mapfactions
+assistance:
+  - 'Assisted world: setup creates a bank, supplies a map listing and currency, and teleports players. Alice is an operator; Bob is an ordinary player.'
+  - 'Land actions include operator teleports. Relic placement, mapping, purchasing, claiming and menu clicks use real client interactions.'
+budget: { depth: 14, actions: 80, states: 60, durationMs: 14400000, settleMs: 700 }
+discovery: { commands: true, menus: true, maxSuggestions: 100 }
+setup:
+  - { verb: macro, args: { name: exploration.connected.bench } }
+  - { player: Alice, verb: useBlock, args: { pos: { x: 384, y: -61, z: 256 }, face: up } }
+  - { verb: macro, args: { name: exploration.connected.stock } }
+probes:
+  - { id: world, query: mapfactions.snapshot }
+  - { id: Alice, query: mapfactions.player, args: { name: Alice } }
+  - { id: Bob, query: mapfactions.player, args: { name: Bob } }
+  - { id: house, query: mapfactions.house, args: { name: Stark } }
+  - { id: claims, query: mapfactions.claims.count }
+actions:
+  - id: found
+    feature: factions.create
+    player: Alice
+    when: { facts.Alice.faction: null }
+    steps: [{ verb: command, args: faction create North Capital }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.player.faction, args: { name: Alice }, expect: { equals: North } } }
+      - { verb: assertPluginState, args: { query: mapfactions.player.leader, args: { name: Alice }, expect: { equals: true } } }
+  - id: uninvited
+    feature: factions.membership.refusal
+    player: Bob
+    when: { facts.Alice.faction: North, facts.Bob.faction: null, facts.Bob.factionInvite: null }
+    steps: [{ verb: command, args: faction join North }]
+    checks:
+      - { verb: assertChat, args: { contains: "haven't been invited" } }
+      - { verb: assertPluginState, args: { query: mapfactions.player.faction, args: { name: Bob }, expect: { equals: null } } }
+  - id: invite
+    feature: factions.membership.invite
+    player: Alice
+    when: { facts.Alice.faction: North, facts.Bob.faction: null, facts.Bob.factionInvite: null }
+    steps: [{ verb: command, args: faction invite Bob }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.player.factionInvite, args: { name: Bob }, expect: { equals: North } } }
+  - id: joined
+    feature: factions.membership.join
+    player: Bob
+    when: { facts.Bob.faction: null, facts.Bob.factionInvite: North }
+    steps: [{ verb: command, args: faction join North }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.player.faction, args: { name: Bob }, expect: { equals: North } } }
+      - { verb: assertPluginState, args: { query: mapfactions.player.factionInvite, args: { name: Bob }, expect: { equals: null } } }
+  - id: roles
+    feature: factions.roles
+    player: Bob
+    when: { facts.Bob.faction: North, facts.Alice.leader: true }
+    steps: [{ verb: command, args: faction disband }]
+    checks:
+      - { verb: assertChat, args: { contains: leader } }
+      - { verb: assertPluginState, args: { query: mapfactions.player.faction, args: { name: Alice }, expect: { equals: North } } }
+  - id: house
+    feature: houses.create
+    player: Alice
+    when: { facts.Alice.faction: North, facts.Alice.house: null }
+    steps:
+      - { verb: command, args: mapfactions house create Stark }
+      - { verb: command, args: mapfactions house relic }
+      - { verb: setHeldItem, args: { item: 'mapfactions:sacred_relic' } }
+      - { verb: useBlock, args: { pos: { x: 114, y: -61, z: 0 }, face: up, sneak: true } }
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.player.house, args: { name: Alice }, expect: { equals: Stark } } }
+      - { verb: assertPluginState, args: { query: mapfactions.house.relicPlaced, args: { name: Stark }, expect: { equals: true } } }
+  - id: allow
+    feature: land.permissions.allow
+    player: Alice
+    when: { facts.house.canClaim: false }
+    steps: [{ verb: command, args: faction allowclaim Stark }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.house.canClaim, args: { name: Stark }, expect: { equals: true } } }
+  - id: deny
+    feature: land.permissions.deny
+    player: Alice
+    when: { facts.house.canClaim: true, facts.claims: 0 }
+    steps: [{ verb: command, args: faction denyclaim Stark }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.house.canClaim, args: { name: Stark }, expect: { equals: false } } }
+  - id: land
+    feature: land.claim
+    player: Alice
+    when: { facts.house.canClaim: true, facts.claims: 0 }
+    steps:
+      - { verb: command, args: tp Alice 112 -60 0 }
+      - { verb: command, args: faction deposit 128 }
+      - { verb: command, args: mapfactions bank buy Capital 1 }
+      - { verb: setHeldItem, args: { item: 'minecraft:filled_map' } }
+      - { verb: command, args: tp Alice 384 -60 256 }
+      - { verb: command, args: mapfactions claim }
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.claims.count, expect: { equals: 1 } } }
+      - { verb: assertPluginState, args: { query: mapfactions.player.managedClaims.count, args: { name: Alice }, expect: { equals: 1 } } }
+  - id: outsider-unclaim
+    feature: land.permissions.refusal
+    player: Bob
+    when: { facts.claims: 1 }
+    steps:
+      - { player: Alice, verb: command, args: tp Bob 386 -60 256 }
+      - { verb: command, args: mapfactions unclaim }
+    checks:
+      - { verb: assertChat, args: { contains: 'Only the faction leader' } }
+      - { verb: assertPluginState, args: { query: mapfactions.claims.count, expect: { equals: 1 } } }
+      - { verb: assertPluginState, args: { query: mapfactions.player.managedClaims.count, args: { name: Bob }, expect: { equals: 0 } } }
+  - id: unclaim
+    feature: land.unclaim
+    player: Alice
+    when: { facts.claims: 1 }
+    steps:
+      - { verb: command, args: tp Alice 384 -60 256 }
+      - { verb: command, args: mapfactions unclaim }
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.claims.count, expect: { equals: 0 } } }
+  - id: left
+    feature: factions.membership.leave
+    player: Bob
+    when: { facts.Bob.faction: North }
+    steps: [{ verb: command, args: faction leave }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.player.faction, args: { name: Bob }, expect: { equals: null } } }
+  - id: kick
+    feature: factions.membership.kick
+    player: Alice
+    when: { facts.Bob.faction: North }
+    steps: [{ verb: command, args: faction kick Bob }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.player.faction, args: { name: Bob }, expect: { equals: null } } }
+  - id: house-disband
+    feature: houses.disband
+    player: Alice
+    when: { facts.Alice.house: Stark, facts.claims: 0 }
+    steps: [{ verb: command, args: mapfactions house disband }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.house, args: { name: Stark }, expect: { equals: null } } }
+  - id: disband
+    feature: factions.disband
+    player: Alice
+    when: { facts.Alice.faction: North, facts.Alice.house: null, facts.Bob.faction: null }
+    steps: [{ verb: command, args: faction disband }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.faction, args: { name: North }, expect: { equals: null } } }
+  - id: menu
+    feature: factions.menu
+    player: Alice
+    steps: [{ verb: command, args: mapfactions menu }]
+    checks:
+      - { verb: waitForScreen, args: { kind: containerGui } }

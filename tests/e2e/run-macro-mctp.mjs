@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 /**
- * Runner-judged macros over MCTP (spike for the feature-map plan, CC spec/40): boots a real NeoForge and Fabric 1.21.1 server
- * (each with its server agent) and MCTEST_MACROS pointing at a scratch folder, starts macros with
- * `bench.runMacro`, and follows each one through `event.macroStep` / `event.macroEnd`, printing the steps as one
- * linear list the way a live view would. Every `expect` is judged HERE, from the evidence window the step reports
- * (what its player was told inside the window); the agent's own reading arrives as `hint` and is only compared.
+ * Runner-judged macros over MCTP (PROTOCOL.md §7.5; commandcenter spec/50 §3.1, §4.2): boots a real NeoForge and Fabric
+ * 1.21.1 server (each with its server agent) and MCTEST_MACROS pointing at a scratch folder, starts macros with
+ * `bench.runMacro` through the RUNNER's own controller (`runJudgedMacro`, packages/runner), and follows each one
+ * through `event.macroStart` / `event.macroStep` / `event.macroEnd`. Every check is judged by the runner's judge from the
+ * evidence window the step reports; the agent's own reading arrives as `hint` and is only compared.
  *
- *   1. a passing macro: every step starts and ends once, in order, nested `run` steps one level deeper, and every
- *      check the runner judges passes (positive control);
+ *   1. a passing macro: started once, every step starts and ends once, in order, nested `run` steps one level deeper,
+ *      every check the runner judges passes (positive control), and the events are the §3.6 envelope;
  *   2. a macro whose expect must fail: the runner says fail and shows what the player was told instead, the run
  *      carries on past it, and a `-/` failure is "carriedOn" (negative control);
  *   3. a macro whose command is refused: that step fails, the run ends "stopped", the next step never starts;
  *   4. the runner's verdict never comes from `hint`: the same judge, given a window with the matching message taken
- *      out, says fail although hint says pass (tamper control, no server needed);
- *   5. bad requests are refused: an unknown macro, and `as` naming a player the agent doesn't own.
+ *      out, says fail although hint says pass (tamper control, no server needed); live, hint and verdict agree;
+ *   5. bad requests are refused: an unknown macro, and `as` naming a player the agent doesn't own;
+ *   6. bench.stopMacro ends a run that would wait 10 minutes, at once;
+ *   7. a `pause` nobody is there for stops the run and reads as a skip; at the bench, bench.continueMacro goes on;
+ *   8. a `/m` typed by a player (an op actor here) reports itself too, `startedBy: "command"`, no session.
  *
  * A lane whose agent jar isn't built is an honest skip. Needs the runner built (`npm run build`).
  *
@@ -22,11 +25,11 @@
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import WebSocket from "ws";
 import { provisionModded } from "../../packages/runner/dist/provision/ModdedProvisioner.js";
 import { findFreePort } from "../../packages/runner/dist/provision/serverCommon.js";
 import { resolveJavaForMc } from "../../packages/runner/dist/provision/jdk.js";
 import { resolveModrinth } from "../../packages/runner/dist/provision/modrinth.js";
+import { MctpClient, Session, judgeCheck, runJudgedMacro } from "../../packages/runner/dist/index.js";
 
 const LANES = [
   {
@@ -75,67 +78,35 @@ macro refused who
   /actor {who} cmd gamemode creative
   /tellraw {who} {"text":"never"}
 end
+
+macro slow
+  # Would wait ten minutes: only bench.stopMacro ends it in time.
+  wait 10m
+  /say never
+end
+
+macro handy who
+  # A step only a person can do, between two that a macro can.
+  /tellraw {who} {"text":"before"}
+  pause Do the thing by hand, then continue.
+  /tellraw {who} {"text":"after"}
+  expect {who} told "after"
+end
+
+macro echo.own
+  # Run as an actor ({me}), the engine's own ✔ lines go to that actor: they must never be evidence.
+  /tellraw {me} {"text":"Allies: "}
+  expect {me} told "Allies:"
+  expect {me} not told "Allies: South" within 1s
+end
+
+macro echo.green
+  # The second check must FAIL: nobody told {me} "the secret word"; only the engine's own ✔ line said it.
+  /tellraw {me} {"text":"nothing to see"}
+  expect {me} not told "the secret word" within 1s
+  expect {me} told "the secret word" within 1s
+end
 `;
-
-// --- the runner's judge: pure, and the only source of a verdict -------------------------------------------------
-
-/** Text compared the way the selectors compare it: colour codes stripped, whitespace collapsed, case-folded. */
-const normalize = (t) => t.replace(/§./g, "").replace(/\s+/g, " ").trim().toLowerCase();
-
-/** Does one told message satisfy the check's text? `{=name}` captures match one word each. */
-function satisfies(message, pattern) {
-  if (!/\{=[A-Za-z_]\w*}/.test(pattern)) return normalize(message).includes(normalize(pattern));
-  const parts = pattern.split(/\{=[A-Za-z_]\w*}/).map((p) => p.trim().split(/\s+/).filter(Boolean)
-    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"));
-  return new RegExp(parts.join("\\s*(\\S+?)\\s*"), "iu").test(normalize(message));
-}
-
-/**
- * pass | fail for one expect, from its evidence window alone. A positive check passes when any message in the
- * window satisfies it; a negated one only when none does AND the window ran its full length.
- */
-export function judge(check) {
-  const seen = check.told.some((t) => satisfies(t.text, check.text));
-  if (check.negate) return !seen && check.closedBy === "timeout" ? "pass" : "fail";
-  return seen ? "pass" : "fail";
-}
-
-// --- plumbing ---------------------------------------------------------------------------------------------------
-
-function connect(url) {
-  return new Promise((resolveWs, reject) => {
-    const ws = new WebSocket(url, "mctp.v1");
-    const pending = new Map();
-    const listeners = new Set();
-    let nextId = 1;
-    ws.on("message", (data) => {
-      const env = JSON.parse(String(data));
-      if (env.id != null && pending.has(env.id)) {
-        pending.get(env.id)(env);
-        pending.delete(env.id);
-      } else if (env.method) {
-        for (const l of listeners) l(env.method, env.params);
-      }
-    });
-    ws.on("open", () => resolveWs({
-      call(method, params) {
-        const id = nextId++;
-        return new Promise((res) => {
-          pending.set(id, res);
-          ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-        });
-      },
-      onEvent(fn) {
-        listeners.add(fn);
-        return () => listeners.delete(fn);
-      },
-      close() {
-        ws.terminate();
-      },
-    }));
-    ws.on("error", reject);
-  });
-}
 
 const failures = [];
 let currentLane = "";
@@ -146,71 +117,39 @@ function assert(cond, label) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * Starts one macro and follows it to its end, printing each step as it closes (the linear live list) and judging
- * every check. Resolves with the steps in order and the run's end.
- */
-async function runMacro(client, sid, name, args) {
-  const steps = new Map();
-  let end;
-  let runId;
-  const early = [];
-  const off = client.onEvent((method, p) => {
-    if (runId == null) {
-      early.push([method, p]); // events can beat the reply that names the run
-      return;
-    }
-    handle(method, p);
-  });
-  function handle(method, p) {
-    if (p?.runId !== runId) return;
-    if (method === "event.macroEnd") {
-      end = p;
-      console.log(`    ${p.status === "done" ? "■ done" : "■ STOPPED"}: ${p.text}`);
-      return;
-    }
-    if (method !== "event.macroStep") return;
-    if (p.phase === "start") {
-      steps.set(p.seq, { seq: p.seq, depth: p.depth, kind: p.kind, text: p.text, where: p.where, started: true });
-      return;
-    }
-    const s = steps.get(p.seq) ?? { seq: p.seq };
-    Object.assign(s, { status: p.status, detail: p.detail, check: p.check, ended: true });
-    if (s.check) s.verdict = judge(s.check);
-    steps.set(p.seq, s);
-    const mark = s.verdict ? (s.verdict === "pass" ? "✔" : "✘") : s.status === "ok" ? "·" : s.status === "carriedOn" ? "~" : "✘";
-    const indent = "  ".repeat(s.depth ?? 0);
-    const why = s.verdict === "fail"
-      ? `  — told ${s.check.who}: ${s.check.told.map((t) => JSON.stringify(t.text)).join(", ") || "(nothing)"}`
-      : s.status !== "ok" && s.status !== "observed" && s.detail ? `  — ${s.detail}` : "";
-    console.log(`    ${indent}${mark} ${s.seq} ${s.kind} ${s.text}${why}`);
-  }
-  console.log(`  ▶ ${name} ${args}`);
-  const reply = await client.call("bench.runMacro", { sessionId: sid, name, args });
-  if (reply.error) {
-    off();
-    throw new Error(`bench.runMacro ${name}: ${reply.error.message}`);
-  }
-  runId = reply.result.runId;
-  for (const [m, p] of early) handle(m, p);
-  const until = Date.now() + 30000;
-  while (!end && Date.now() < until) await sleep(50);
-  off();
-  return { runId, steps: [...steps.values()].sort((a, b) => a.seq - b.seq), end };
+/** Prints one run as a live view would: one line per step as it ends, indented by depth. */
+function printer() {
+  return {
+    onStepEnd(s) {
+      const mark = s.verdict
+        ? (s.verdict === "pass" ? "✔" : "✘")
+        : s.status === "pass" ? (s.agentStatus === "carriedOn" ? "~" : "·") : s.status === "skip" ? "○" : "✘";
+      const why = s.verdict === "fail" ? `  — ${s.actual}` : s.status !== "pass" && s.detail ? `  — ${s.detail}` : "";
+      console.log(`    ${"  ".repeat(s.depth)}${mark} ${s.seq} ${s.kind} ${s.text}${why}`);
+    },
+  };
 }
 
-// --- the test ---------------------------------------------------------------------------------------------------
+async function run(session, name, args, extra = {}) {
+  console.log(`  ▶ ${name} ${args ?? ""}`);
+  const result = await runJudgedMacro(session, { name, ...(args ? { args } : {}), ...(extra.as ? { as: extra.as } : {}) }, {
+    timeoutMs: extra.timeoutMs ?? 30000,
+    hooks: { ...printer(), ...(extra.onPause ? { onPause: extra.onPause } : {}) },
+  });
+  console.log(`    ■ ${result.end}: ${result.verdict} — ${result.reason}`);
+  return result;
+}
 
 async function main() {
-  console.log("=== tamper control (judge only) ===");
-  const honest = { who: "Bob", text: "ticket is #42", negate: false, closedBy: "match", hint: "pass",
+  console.log("=== tamper control (the runner's judge, no server) ===");
+  const honest = { who: "Bob", text: "ticket is #42", negate: false, windowMs: 5000, closedBy: "match", hint: "pass",
     told: [{ seq: 7, text: "Your ticket is #42." }] };
-  assert(judge(honest) === "pass", "an honest window with the message passes");
-  assert(judge({ ...honest, told: [] }) === "fail", "the same window without the message fails although hint says pass");
-  assert(judge({ ...honest, negate: true, closedBy: "match" }) === "fail", "a negated check whose message arrived fails");
-  assert(judge({ ...honest, negate: true, told: [], closedBy: "match" }) === "fail",
+  assert(judgeCheck(honest) === "pass", "an honest window with the message passes");
+  assert(judgeCheck({ ...honest, told: [] }) === "fail", "the same window without the message fails although hint says pass");
+  assert(judgeCheck({ ...honest, negate: true, closedBy: "match" }) === "fail", "a negated check whose message arrived fails");
+  assert(judgeCheck({ ...honest, negate: true, told: [], closedBy: "match" }) === "fail",
     "a negated check whose window was cut short is not a pass");
-  assert(judge({ ...honest, text: "listed it as #{=n}", told: [{ seq: 1, text: "The bank listed it as #12." }] }) === "pass",
+  assert(judgeCheck({ ...honest, text: "listed it as #{=n}", told: [{ seq: 1, text: "The bank listed it as #12." }] }) === "pass",
     "a {=capture} pattern matches one word");
 
   const wanted = process.argv[2];
@@ -219,7 +158,7 @@ async function main() {
     console.log(`\nFAILED (${failures.length}): ${failures.join("; ")}`);
     process.exit(1);
   }
-  console.log("\nRunner-judged macro spike PASSED");
+  console.log("\nRunner-judged macros PASSED");
 }
 
 async function runLane(lane) {
@@ -231,38 +170,41 @@ async function runLane(lane) {
   console.log(`\n=== ${lane.id} 1.21.1 ===`);
   const instanceDir = mkdtempSync(join(tmpdir(), "mctest-macro-mctp-"));
   const macroDir = mkdtempSync(join(tmpdir(), "mctest-macro-mctp-files-"));
-  writeFileSync(join(macroDir, "spike.macro"), MACROS);
+  writeFileSync(join(macroDir, "e2e.macro"), MACROS);
   process.env.MCTEST_MACROS = macroDir; // the provisioner's child inherits process.env
   const gamePort = await findFreePort("127.0.0.1", 25800, 25999);
   const agentPort = await findFreePort("127.0.0.1", gamePort + 1, 25999);
   const cacheDir = resolve(".mc-test/cache");
   const javaPath = await resolveJavaForMc("1.21.1", { cacheDir });
   let server;
-  let client;
+  const client = new MctpClient();
   try {
     server = await lane.boot({
       bindHost: "127.0.0.1", gamePort, instanceDir, cacheDir, javaPath,
       agents: [{ name: `server-${lane.id}`, jarPath: resolve(lane.jar), port: agentPort }],
-      eulaAccepted: true, bootTimeoutMs: 300000,
+      ops: ["Alice"], eulaAccepted: true, bootTimeoutMs: 300000,
     });
-    client = await connect(server.agentEndpoints[0]?.url ?? `ws://127.0.0.1:${agentPort}/mctp`);
-    const created = await client.call("session.create", {
-      protocolVersion: "1.0",
-      client: { name: "macro-mctp-e2e", version: "0.1.0", lang: "ts" },
-      requiredCapabilities: ["benchMacros", "fakePlayers"],
-    });
-    const sid = created.result?.sessionId;
-    if (!assert(sid != null, "session.create with requiredCapabilities [benchMacros] is accepted")) {
-      throw new Error(JSON.stringify(created.error ?? created));
+    await client.connect(server.agentEndpoints[0]?.url ?? `ws://127.0.0.1:${agentPort}/mctp`);
+    const session = new Session(client);
+    let created;
+    try {
+      created = await session.create({ protocolVersion: "1.0", requiredCapabilities: ["benchMacros", "fakePlayers"] });
+    } catch (e) {
+      assert(false, `session.create with requiredCapabilities [benchMacros] is accepted (${e.message})`);
+      return;
     }
-    const bob = await client.call("player.spawnFake", { sessionId: sid, name: "Bob", persist: true });
-    if (!bob.result?.ok) throw new Error(`spawnFake: ${JSON.stringify(bob.error)}`);
+    assert(created.grantedCapabilities?.includes("benchMacros"), "the agent grants benchMacros");
+    // Raw frames, to check the wire shape the controller hides.
+    const frames = [];
+    client.onNotification((method, params) => frames.push({ method, params }));
+    await session.call("player.spawnFake", { name: "Bob", persist: true });
+    await session.call("player.spawnFake", { name: "Alice", persist: true });
     await sleep(500);
 
     console.log("\n--- 1. a passing macro ---");
-    const greet = await runMacro(client, sid, "greet", "Bob");
-    assert(greet.end?.status === "done", "greet ends done");
-    assert(greet.steps.every((s) => s.started && s.ended), "every step started and ended exactly once");
+    const greet = await run(session, "greet", "Bob");
+    assert(greet.end === "done" && greet.verdict === "pass", "greet ends done and the runner says pass");
+    assert(greet.steps.every((s) => s.status && s.endedAt), "every step started and ended exactly once");
     assert(greet.steps.map((s) => `${s.depth}:${s.kind}`).join(" ") ===
       "0:command 0:expect 0:expect 0:run 1:say 1:command 1:expect",
       `steps in order, nested ones a level deeper (${greet.steps.map((s) => `${s.depth}:${s.kind}`).join(" ")})`);
@@ -270,33 +212,90 @@ async function runLane(lane) {
     assert(greetChecks.length === 3 && greetChecks.every((s) => s.verdict === "pass"), "the runner judges all 3 checks pass");
     assert(greetChecks[1].check.negate && greetChecks[1].check.closedBy === "timeout",
       "the negated check watched its whole 1 s window");
+    assert(greet.title === "greet who=Bob" && greet.startedBy === "mctp", `event.macroStart named the run (${greet.title}, ${greet.startedBy})`);
+    const mine = frames.filter((f) => f.params?.data?.runId === greet.runId);
+    assert(mine.length > 0 && mine.every((f) => f.params.sessionId === created.sessionId && f.params.tsMs > 0 && f.params.data),
+      "every event is the §3.6 envelope {sessionId, tsMs, data} naming the session that started it");
+    assert(mine[0]?.method === "event.macroStart" && mine.at(-1)?.method === "event.macroEnd",
+      "macroStart comes first and macroEnd last");
 
     console.log("\n--- 2. an expect that must fail ---");
-    const wrong = await runMacro(client, sid, "wrong", "Bob");
+    const wrong = await run(session, "wrong", "Bob");
     const wrongCheck = wrong.steps.find((s) => s.kind === "expect");
-    assert(wrongCheck?.verdict === "fail", "the runner judges the #43 check fail");
-    assert(wrongCheck?.check.told.some((t) => t.text.includes("#42")), "its evidence shows what Bob was told instead (#42)");
-    assert(wrong.steps.find((s) => s.text?.startsWith("-/actor"))?.status === "carriedOn", "the -/ refusal is carriedOn");
-    assert(wrong.end?.status === "done" && wrong.steps.at(-1)?.status === "ok", "the run carried on to its last step");
+    assert(wrongCheck?.verdict === "fail" && wrong.verdict === "fail", "the runner judges the #43 check fail, and the run red");
+    assert(wrongCheck?.check.told.some((t) => t.text.includes("#42")), `its evidence shows what Bob was told instead (${wrongCheck?.actual})`);
+    assert(wrong.steps.find((s) => s.text?.startsWith("-/actor"))?.agentStatus === "carriedOn", "the -/ refusal is carriedOn");
+    assert(wrong.end === "done" && wrong.steps.at(-1)?.status === "pass", "the run carried on to its last step");
 
     console.log("\n--- 3. a refused command stops the run ---");
-    const refused = await runMacro(client, sid, "refused", "Bob");
-    assert(refused.steps[0]?.status === "failed", "the refused /actor step ends failed");
-    assert(refused.end?.status === "stopped", "the run ends stopped");
+    const refused = await run(session, "refused", "Bob");
+    assert(refused.steps[0]?.status === "fail", "the refused /actor step fails");
+    assert(refused.end === "stopped" && refused.verdict === "fail", "the run ends stopped, and red");
     assert(refused.steps.length === 1, "the step after it never started");
+    // The reason is what the server said in red — both lines of a syntax error, down to where — not a pointer to
+    // a chat a report reader never saw.
+    const refusedWhy = refused.steps[0]?.detail ?? "";
+    assert(/<--\[HERE\]/.test(refusedWhy) && !/red message above/.test(refusedWhy),
+      `its reason is what the server said (${JSON.stringify(refusedWhy)})`);
 
     console.log("\n--- 4. hints vs verdicts (live) ---");
-    const all = [...greet.steps, ...wrong.steps].filter((s) => s.check);
-    assert(all.every((s) => s.check.hint === s.verdict), "with an honest agent, its hint and the runner's verdict agree");
+    assert([greet, wrong].every((r) => r.hintDisagreements === 0), "with an honest agent, its hint and the runner's verdict agree");
 
     console.log("\n--- 5. refused requests ---");
-    const unknown = await client.call("bench.runMacro", { sessionId: sid, name: "nope" });
-    assert(unknown.error?.code === -32602, `an unknown macro is invalidParams (${unknown.error?.message})`);
-    const notOurs = await client.call("bench.runMacro", { sessionId: sid, name: "greet", args: "Bob", as: "Notch" });
-    assert(notOurs.error?.code === -32602, `as: a player the agent doesn't own is refused (${notOurs.error?.message})`);
+    const unknown = await runJudgedMacro(session, { name: "nope" }).then(() => null, (e) => e);
+    assert(unknown?.name === "MacroStartError", `an unknown macro is refused (${unknown?.message})`);
+    const notOurs = await runJudgedMacro(session, { name: "greet", args: "Bob", as: "Notch" }).then(() => null, (e) => e);
+    assert(/not an agent-owned actor/.test(notOurs?.message ?? ""), `as: a player the agent doesn't own is refused (${notOurs?.message})`);
+    const badStop = await session.call("bench.stopMacro", { runId: "mr_00000000" }).then(() => null, (e) => e);
+    assert(badStop?.code === -32602, "bench.stopMacro of an unknown run is invalidParams");
+
+    console.log("\n--- 6. bench.stopMacro ---");
+    const t0 = Date.now();
+    const slow = await run(session, "slow", undefined, { timeoutMs: 1500 });
+    assert(slow.verdict === "error" && slow.end === "stopped", `a run past its budget is stopped and reads as an error (${slow.reason})`);
+    assert(Date.now() - t0 < 10000, "it ended within seconds, not ten minutes");
+    const again = await session.call("bench.stopMacro", { runId: slow.runId });
+    assert(again.stopped === false, "stopping it again says it had already finished");
+
+    console.log("\n--- 7. pauses ---");
+    const unattended = await run(session, "handy", "Bob");
+    assert(unattended.verdict === "skip" && /needs a person/.test(unattended.reason), `unattended, a pause stops the run: a skip (${unattended.reason})`);
+    assert(!unattended.steps.some((s) => s.kind === "expect"), "nothing after the pause ran");
+    let asked = 0;
+    const attended = await run(session, "handy", "Bob", { onPause: async () => { asked++; await sleep(300); return true; } });
+    assert(asked === 1 && attended.verdict === "pass", "at the bench, the pause waits for the person and bench.continueMacro goes on");
+
+    console.log("\n--- 8. a /m typed in game ---");
+    const before = frames.length;
+    await session.call("player.act", { name: "Alice", verb: "command", args: { command: "op Alice" } }).catch(() => {});
+    await session.call("player.act", { name: "Alice", verb: "command", args: { command: "m greet Bob" } });
+    const deadline = Date.now() + 15000;
+    while (!frames.slice(before).some((f) => f.method === "event.macroEnd") && Date.now() < deadline) await sleep(100);
+    const typed = frames.slice(before);
+    const start = typed.find((f) => f.method === "event.macroStart");
+    assert(start?.params.data.startedBy === "command" && start?.params.data.who === "Alice",
+      `the typed run announced itself: startedBy command, who Alice (${JSON.stringify(start?.params.data)})`);
+    assert(start && !("sessionId" in start.params), "a typed run carries no session");
+    const checks = typed.filter((f) => f.method === "event.macroStep" && f.params.data.check);
+    assert(checks.length === 3 && checks.every((f) => judgeCheck(f.params.data.check) === "pass"),
+      "the runner's judge passes every check of the typed run from its windows");
+
+    // Found by Explore on MapFactions (2026-10-17): run as an actor, the engine's ✔ lines went to that actor and
+    // into its told log, so a negated check read its own echo (a false red) and a later check could read an
+    // earlier one's (a false green).
+    console.log("\n--- 9. the engine's own lines are never evidence ---");
+    const own = await run(session, "echo.own", undefined, { as: "Alice" });
+    assert(own.verdict === "pass", `a negated check passes though its own ✔ line went to the same actor (${own.reason})`);
+    const green = await run(session, "echo.green", undefined, { as: "Alice" });
+    const second = green.steps.filter((s) => s.check)[1];
+    assert(second?.verdict === "fail" && green.verdict === "fail",
+      `a check is never satisfied by the engine's own line (${second?.verdict}: ${second?.actual})`);
+    const windows = [...own.steps, ...green.steps].flatMap((s) => s.check?.told ?? []);
+    assert(windows.every((t) => !/[✔✘]/.test(t.text)), `no window holds an engine line (${JSON.stringify(windows.map((t) => t.text))})`);
   } finally {
-    client?.close();
+    await client.close().catch(() => {});
     await server?.stop().catch(() => {});
+    delete process.env.MCTEST_MACROS;
   }
 }
 

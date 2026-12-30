@@ -1,0 +1,45 @@
+# Deliberately broken: with `--guide docs/GUIDE.broken.md`, `mc-test validate-features` reports each rule once
+# (packages/runner/test/features.test.ts): unique-id, id-prefix (warning), macro-call, macro-file, mctest-file,
+# approved, guide-box and told-lang (warning). The schema rule has its own file (features.schema-broken.yml):
+# a file of the wrong shape can't be checked any further.
+version: 1
+macros: macros-broken
+run:
+  as: Alice
+features:
+  - id: tickets.take
+    section: "2.1 Taking a ticket"
+    expectations:
+      - id: tickets.take.told
+        text: A player who takes a ticket is told its number.
+        told: "Your ticket is #42"
+        how: { macro: ticket.take, args: Bob }
+        state: approved
+        approved: { by: user, on: 2026-10-16, hash: "sha256:db50cb3c8a45b70a" }
+      - id: tickets.take.menu
+        text: The ticket menu lists the ticket.
+        how: { hand: "Open the ticket menu as Bob and look for ticket #42." }
+        state: approved
+        # approved, then edited: the pin no longer matches (the approved rule)
+        approved: { by: user, on: 2026-10-16, hash: "sha256:0123456789abcdef" }
+      - id: tickets.take.told
+        text: The same id twice (the unique-id rule).
+        how: { hand: "Look again." }
+        state: proposed
+      - id: queue.ordered
+        text: An id outside its feature (the id-prefix warning).
+        how: { hand: "Check the queue order." }
+        state: proposed
+      - id: tickets.take.missing-macro
+        text: A macro that doesn't exist (the macro-call rule).
+        how: { macro: ticket.takee, args: Bob }
+        state: proposed
+      - id: tickets.take.missing-test
+        text: A test file that doesn't exist (the mctest-file rule).
+        how: { mctest: tests/nope.mctest.yml }
+        state: proposed
+      - id: tickets.take.paraphrased
+        text: A told text that isn't in the lang file (the told-lang warning).
+        told: "Here is your ticket"
+        how: { hand: "Take a ticket." }
+        state: proposed

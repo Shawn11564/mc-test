@@ -1,0 +1,27 @@
+# The ticket desk: a tiny stand-in SUT made of commands, for mc-test's features tests
+# (packages/runner/test/features.test.ts, tests/e2e/run-features.mjs).
+
+macro cast
+  # Brings in the cast: Alice (an operator who runs the checks) and Bob.
+  -/actor spawn Alice
+  -/op Alice
+  -/actor spawn Bob
+  wait 1s
+end
+
+macro desk.open
+  # Opens the ticket desk.
+  /say The ticket desk is open
+end
+
+macro ticket.take who
+  # {who} takes a ticket and is told its number.
+  /tellraw {who} {"text":"Your ticket is #42."}
+  expect {who} told "Your ticket is #42"
+end
+
+macro ticket.twice who
+  # {who} asks for a second ticket and must be refused. The desk hands one out anyway: this check fails.
+  /tellraw {who} {"text":"Your ticket is #43."}
+  expect {who} told "You already have a ticket" within 1s
+end

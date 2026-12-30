@@ -1,0 +1,53 @@
+version: 1
+name: OpenRegions player exploration
+players: [Tester, Bot2]
+roots: [or]
+seed: regions
+setup:
+  - { verb: fixture, args: { fixture: playerPosition, args: { player: Tester, x: 0.5, y: -60, z: 0.5 } } }
+  - { verb: fixture, args: { fixture: playerPosition, args: { player: Bot2, x: 4.5, y: -60, z: 0.5 } } }
+budget: { depth: 4, actions: 35, states: 30, durationMs: 600000, settleMs: 250 }
+probes:
+  - { id: regions, query: regions.list }
+  - { id: active, query: regions.active }
+  - { id: sanctuary, query: regions.exists, args: { name: Sanctuary } }
+actions:
+  - id: regions.open
+    feature: regions.browse
+    steps:
+      - { verb: command, args: or }
+    checks:
+      - { verb: waitForScreen, args: { titleContains: OpenRegions } }
+  - id: regions.list
+    feature: regions.browse
+    when: { players.Tester.menu.title: OpenRegions }
+    steps:
+      - { verb: click, args: { label: Regions } }
+    checks:
+      - { verb: waitForScreen, args: { titleContains: Regions } }
+  - id: regions.load
+    feature: regions.load
+    parameters: { name: [TestRegion, Spawn, Market] }
+    when: { players.Tester.menu.title: Regions }
+    steps:
+      - { verb: click, args: { label: "${name}" } }
+    checks:
+      - { verb: assertPluginState, args: { query: regions.active, expect: "${name}" } }
+      - { verb: assertChat, args: { contains: "Region loaded: ${name}", timeoutMs: 1000 } }
+  - id: regions.create
+    feature: regions.manage
+    when: { players.Tester.menu.title: Regions, facts.sanctuary: false }
+    steps:
+      - { verb: click, args: { label: Create } }
+    checks:
+      - { verb: assertPluginState, args: { query: regions.exists, args: { name: Sanctuary }, expect: true } }
+  - id: regions.other-player
+    feature: regions.multiplayer
+    when: { facts.active: TestRegion }
+    player: Bot2
+    steps:
+      - { verb: command, args: or }
+      - { verb: click, args: { label: Regions } }
+      - { verb: click, args: { label: Market } }
+    checks:
+      - { verb: assertPluginState, args: { query: regions.active, expect: Market } }

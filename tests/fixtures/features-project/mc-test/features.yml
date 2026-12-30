@@ -1,0 +1,55 @@
+# The ticket desk's features (commandcenter spec/50 §4.1): a valid file — `mc-test validate-features` finds no
+# error in it. Two checks pass and one fails on purpose (tickets.once.refused), one is by hand, one is a test file,
+# and one is still proposed (never run).
+version: 1
+macros: macros
+run:
+  as: Alice
+  setup:
+    - { macro: cast }
+features:
+  - id: tickets.take
+    section: "2.1 Taking a ticket"
+    summary: Taking a ticket at the desk.
+    sources: [docs/GUIDE.md#2.1]
+    setup:
+      - { macro: desk.open }
+    expectations:
+      - id: tickets.take.told
+        text: A player who takes a ticket is told its number.
+        told: "Your ticket is #42"
+        how: { macro: ticket.take, args: Bob }
+        state: approved
+        approved: { by: user, on: 2026-10-16, hash: "sha256:db50cb3c8a45b70a" }
+        source: "GUIDE §2.1 step 1"
+      - id: tickets.take.menu
+        text: The ticket menu lists the ticket.
+        how: { hand: "Open the ticket menu as Bob and look for ticket #42." }
+        state: approved
+        approved: { by: user, on: 2026-10-16, hash: "sha256:f4effea6808b5965" }
+        source: "GUIDE §2.1 step 2"
+  - id: tickets.once
+    section: "2.2 One ticket each"
+    summary: Every player gets one ticket.
+    expectations:
+      - id: tickets.once.refused
+        text: A second ticket is refused.
+        told: "You already have a ticket"
+        how: { macro: ticket.twice, args: Bob }
+        state: approved
+        approved: { by: user, on: 2026-10-16, hash: "sha256:bf07f4d820eac8e8" }
+        source: "GUIDE §2.2 step 1"
+      - id: tickets.once.desk-says-so
+        text: The desk says why it refused.
+        told: "You already have a ticket"
+        how: { macro: ticket.twice, args: Bob }
+        state: proposed
+        source: "Claude: the refusal should name the rule, not just refuse"
+  - id: desk.open
+    summary: The desk opens.
+    expectations:
+      - id: desk.open.test
+        text: The desk opens when asked.
+        how: { mctest: tests/desk-open.mctest.yml }
+        state: approved
+        approved: { by: user, on: 2026-10-16, hash: "sha256:6dcf98f650ab42ec" }

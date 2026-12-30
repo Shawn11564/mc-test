@@ -40,6 +40,7 @@ jobs:
       - run: npm ci
       - name: Build runner (dependency order)
         run: |
+          npm run build -w @mc-test/port-lease
           npm run build -w @mc-test/protocol
           npm run build -w @mc-test/driver-headless
           npm run build -w @mc-test/driver-inprocess
@@ -59,6 +60,12 @@ jobs:
       # The harness asserts every outcome and exits non-zero on any regression.
       - name: Run real-boot E2E harness
         run: node tests/e2e/run-real-boot.mjs --flake=3
+
+      - name: Run breadth-first player exploration E2E
+        run: npm run test:exploration:e2e
+
+      - name: Verify JaCoCo resets reused report output
+        run: npm run test:coverage:reset
 
       # Phase-2 world-interaction verbs: positive placement, its no-sneak negative
       # control, the truth-confirmed run (Bukkit agent), and the pixel capability skip.
@@ -111,6 +118,7 @@ jobs:
       - run: npm ci
       - name: Build runner (dependency order)
         run: |
+          npm run build -w @mc-test/port-lease
           npm run build -w @mc-test/protocol
           npm run build -w @mc-test/driver-headless
           npm run build -w @mc-test/driver-inprocess
@@ -171,6 +179,7 @@ jobs:
       - run: npm ci
       - name: Build runner (dependency order)
         run: |
+          npm run build -w @mc-test/port-lease
           npm run build -w @mc-test/protocol
           npm run build -w @mc-test/driver-headless
           npm run build -w @mc-test/driver-inprocess
@@ -254,6 +263,7 @@ jobs:
       - run: npm ci
       - name: Build runner (dependency order)
         run: |
+          npm run build -w @mc-test/port-lease
           npm run build -w @mc-test/protocol
           npm run build -w @mc-test/driver-headless
           npm run build -w @mc-test/driver-inprocess
@@ -351,6 +361,7 @@ jobs:
       - run: npm ci
       - name: Build runner (dependency order)
         run: |
+          npm run build -w @mc-test/port-lease
           npm run build -w @mc-test/protocol
           npm run build -w @mc-test/driver-headless
           npm run build -w @mc-test/driver-inprocess

@@ -91,6 +91,8 @@ artifacts bundle) land under `./mc-test-report/`. JVM/IntelliJ users can instead
 
 **User docs (start here):**
 
+- [`PLAYER_EXPLORATION.md`](./docs/PLAYER_EXPLORATION.md) — breadth-first player command/menu exploration, multiple players, feature evidence, code coverage, replay profiles and draft guides (`mc-test crawl`).
+
 - [`GETTING_STARTED.md`](./docs/GETTING_STARTED.md) — install → run the regions test → write your own.
 - [`SETUP_AND_USAGE.md`](./docs/SETUP_AND_USAGE.md) — one-page setup + CLI/Gradle usage + authoring reference.
 - [`AUTHORING.md`](./docs/AUTHORING.md) — step verbs, selectors, capabilities, fluent ↔ YAML, plus

@@ -40,6 +40,7 @@ jobs:
       # import @mc-test/protocol's built dist — so build in explicit dep order.
       - name: Build (dependency order)
         run: |
+          npm run build -w @mc-test/port-lease
           npm run build -w @mc-test/protocol
           npm run build -w @mc-test/driver-headless
           npm run build -w @mc-test/driver-inprocess
@@ -48,6 +49,18 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck --workspaces --if-present
+
+      # `mc-test validate-features` checks macro calls with the agent core's own GuideCheck,
+      # so its tests need the core jar (they'd skip without it, and a skip proves nothing).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.4.0'
+      - name: Agent core jar (GuideCheck, for validate-features)
+        run: gradle -p agents :core:jar
 
       # Includes the M1 conformance replays, validate-fixtures, the mappings
       # import-scan (m4/m5.test.ts), and the mock-agent E2E + mutation control.

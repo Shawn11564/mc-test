@@ -1,0 +1,96 @@
+# From MapFactions' root, after building its jar and mc-test's NeoForge server agent:
+# node ../mc-test/packages/runner/dist/cli.js crawl ../mc-test/examples/factions/mapfactions.explore.yml --matrix mc-test/mc-test.yml --target playtest-1.21.1 --macros ../mc-test/examples/factions/macros --out build/exploration
+# This explicit actor lane exercises a real NeoForge server; it does not test a modded client.
+version: 1
+name: MapFactions faction and land exploration
+backend: nativeActors
+players: [Alice, Bob]
+roots: [faction, mapfactions]
+seed: mapfactions
+assistance:
+  - 'Native actor macros include administrative world preparation, currency, mapping and teleports. Their nested commands remain recorded; this is not connected-client coverage.'
+budget: { depth: 10, actions: 60, states: 40, durationMs: 3600000 }
+discovery: { commands: false, menus: true }
+setup:
+  - { verb: macro, args: { name: features.bench } }
+probes:
+  - { id: world, query: mapfactions.snapshot }
+  - { id: Alice, query: mapfactions.player, args: { name: Alice } }
+  - { id: Bob, query: mapfactions.player, args: { name: Bob } }
+  - { id: house, query: mapfactions.house, args: { name: Stark } }
+  - { id: claims, query: mapfactions.claims.count }
+actions:
+  - id: found
+    feature: factions.create
+    when: { facts.Alice.faction: null }
+    steps:
+      - { verb: macro, args: { name: org.found, args: Alice North Stark } }
+    checks:
+      - { verb: assertPluginState, args: { query: mapfactions.player.faction, args: { name: Alice }, expect: { equals: North } } }
+      - { verb: assertPluginState, args: { query: mapfactions.house.relicPlaced, args: { name: Stark }, expect: { equals: true } } }
+  - id: uninvited
+    feature: factions.membership.refusal
+    when: { facts.Alice.faction: North, facts.Bob.faction: null, facts.Bob.factionInvite: null }
+    steps:
+      - { verb: macro, args: { name: member.uninvited, args: Bob } }
+    checks:
+      - { verb: assertPluginState, args: { query: mapfactions.player.faction, args: { name: Bob }, expect: { equals: null } } }
+  - id: joined
+    feature: factions.membership.join
+    when: { facts.Alice.faction: North, facts.Bob.faction: null }
+    steps:
+      - { verb: macro, args: { name: faction.join, args: Bob } }
+    checks:
+      - { verb: assertPluginState, args: { query: mapfactions.player.faction, args: { name: Bob }, expect: { equals: North } } }
+  - id: roles
+    feature: factions.roles
+    when: { facts.Bob.faction: North }
+    steps:
+      - { verb: macro, args: { name: member.leader-only, args: Bob } }
+    checks:
+      - { verb: assertPluginState, args: { query: mapfactions.player.leader, args: { name: Bob }, expect: { equals: false } } }
+  - id: left
+    feature: factions.membership.leave
+    when: { facts.Bob.faction: North }
+    steps:
+      - { verb: macro, args: { name: member.leave, args: Bob } }
+    checks:
+      - { verb: assertPluginState, args: { query: mapfactions.player.faction, args: { name: Bob }, expect: { equals: null } } }
+  - id: land
+    feature: land.claim
+    when: { facts.Alice.faction: North, facts.claims: 0, facts.house.canClaim: true }
+    steps:
+      - { verb: macro, args: { name: exploration.claim, args: Alice A } }
+    checks:
+      - { verb: assertPluginState, args: { query: mapfactions.claims.count, expect: { equals: 1 } } }
+      - { verb: assertPluginState, args: { query: mapfactions.player.managedClaims.count, args: { name: Alice }, expect: { equals: 1 } } }
+  - id: deny
+    feature: land.permissions.deny
+    when: { facts.house.canClaim: true }
+    steps: [{ verb: command, args: faction denyclaim Stark }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.house.canClaim, args: { name: Stark }, expect: { equals: false } } }
+  - id: allow
+    feature: land.permissions.allow
+    when: { facts.house.canClaim: false }
+    steps: [{ verb: command, args: faction allowclaim Stark }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.house.canClaim, args: { name: Stark }, expect: { equals: true } } }
+  - id: unclaim
+    feature: land.unclaim
+    when: { facts.claims: 1 }
+    steps: [{ verb: command, args: mapfactions unclaim }]
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.claims.count, expect: { equals: 0 } } }
+  - id: disband
+    feature: factions.disband
+    when: { facts.Alice.faction: North, facts.claims: 0 }
+    steps:
+      - { verb: command, args: mapfactions house disband }
+      - { verb: command, args: faction disband }
+    checks:
+      - { verb: waitForPluginState, args: { query: mapfactions.faction, args: { name: North }, expect: { equals: null } } }
+  - id: menu
+    feature: factions.menu
+    steps:
+      - { verb: command, args: mapfactions menu }

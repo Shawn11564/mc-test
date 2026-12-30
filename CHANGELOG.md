@@ -10,6 +10,95 @@ All notable changes to this project are recorded here. The format is based on
 
 ## [Unreleased]
 
+### 2026-12-09 — rendered clients on arm64 Linux (commandcenter spec/74, the Mac homeserver's VMs)
+- **Arm64 natives**: Mojang's version JSONs ship no `natives-linux-arm64` LWJGL jars (1.21.1 has macOS and Windows
+  arm64 only), and `nativesMatch` took an arch-less classifier (`natives-linux`) on any arch, so an arm64 Linux host
+  extracted x86-64 `.so` files and the client could not load GLFW. An arch-less natives classifier now means x86-64
+  only, and `armNativesFallback` (in `selectLibraries`) adds LWJGL's own `natives-<os>-arm64` of the same version
+  from Maven Central for each LWJGL natives library the JSON lacks an arm64 sibling for, as Fabric Loom's
+  `ArmNativesLibraryProcessor` does. macOS and Windows arm64 no longer extract the x86-64 jar beside the arm64 one
+  (both flattened into one natives dir, the last one won). Legacy (≤1.18) `natives` maps are unchanged: x86 only.
+- Tests: `resolve.test.ts` against Mojang's real 1.21.1 version JSON (`test/fixtures/minecraft-1.21.1.version.json`)
+  for linux x64/arm64, macOS arm64 and Windows x64; `provisioner.test.ts` pins `arch` everywhere (two tests took the
+  host's) and checks an arm64 provision never fetches the x86-64 jar.
+
+### 2026-10-26 — filmed rendered clients, off-screen under WSL, `wait` (commandcenter spec/53, the proving ground)
+- **`--video [fps]`**: a rendered client on a managed Xvfb is filmed from its own framebuffer (`Xvfb -fbdir`):
+  `launch/FrameRecorder.ts` samples the XWD screen file, writes PNG frames on a wall-clock timeline (`frames.json`,
+  `frames.ffconcat`) and an H.264 `video.mp4` when ffmpeg is on PATH or in `MC_TEST_FFMPEG`. Nothing runs in the game.
+  `DriverHandle.framebuffer()` exposes the source; the video is case evidence and never a verdict.
+- **Never on the desktop under WSL**: `startDisplay` refuses to reuse WSLg's display (`isWslgDisplay`) and starts a
+  private Xvfb; the client loses `WAYLAND_DISPLAY`. (A WSL run used to put the client window on the Windows desktop.)
+- **`wait`** step verb (`wait: 1500` or `{ ms }`, at most 60 s, no capability): a fixed hold for filmed runs. Not for
+  waiting on state: `waitFor*` verbs do that.
+- **Target `windowSize` and `clientName`** reach the in-process driver; Forge/NeoForge get `--width/--height` too.
+- **Automated client options**: `options.txt` pins `pauseOnLostFocus:false`, `tutorialStep:none`, `joinedFirstServer`,
+  `onboardAccessibility:false`, `skipMultiplayerWarning` (no first-run toasts over the GUI).
+- Proven on a real NeoForge 1.21.1 client with MapFactions in WSL Ubuntu (Node 18, Xvfb, llvmpipe): 42 frames over
+  10.8 s at 1280x720, encoded with Windows' ffmpeg into an 11 s MP4; and through Command Center's whole proving loop.
+
+### 2026-10-16 — feature maps: runner-judged macros, `features.yml`, coverage, `watch` (commandcenter spec/50 FM-A…FM-D)
+- **Runner-judged macros, canonical** (PROTOCOL.md §7.5, no longer provisional): capability `benchMacros` with
+  `bench.runMacro`, `bench.stopMacro` and `bench.continueMacro`, and `event.macroStart` / `event.macroStep` /
+  `event.macroEnd` in the §3.6 envelope, with schema pairs and conformance fixtures. The runner's judge
+  (`packages/runner/src/engine/MacroJudge.ts`) decides every check from its evidence window. The agent's ✔/✘ travels
+  as `hint` and is only compared. `told-matching.json` is one table, tested against both the judge and the agent's
+  `ToldLog`. New step verb `macro` (`- macro: "name args"`, or `{ name, args, as, timeoutMs }`), streamed as
+  `<i>:macro` with the macro's own steps as `<i>.<seq>:<kind>`, and stored in `results.json` `steps[]`.
+  - An unattended `pause` stops the run and is a skip that needs a person. `--at-bench` waits for the person.
+  - A run past its budget is stopped and reads as an error.
+  - A refused command's reason is the server's own red text (both lines of a syntax error), not "see the red
+    message above".
+- **`mc-test/features.yml`** (docs/AUTHORING.md, *Features*): schema `features.schema.json` in `@mc-test/protocol`.
+  `mc-test validate-features` checks ids, `how` (macro calls through GuideCheck, test files), approval pins and,
+  with `--guide`, guide boxes against expectations. `mc-test run --features` runs the approved expectations in order,
+  on one boot per target:
+  - `run.as`, `run.setup` and a feature's `setup` (a failed setup makes the cases it guards `SETUP_FAILED`);
+  - by-hand ones are `BY_HAND` skips, or asked with `--at-bench`;
+  - `--agent ws://…` runs on a bench server that's already up.
+
+  Cases carry `expectation`, `feature`, `section`, `how` and `judged_by`.
+- **Gradle tasks `mcTestValidateFeatures` and `mcTestFeatures`** (gradle-plugin/README.md, *Feature maps*): thin
+  front doors over `mc-test validate-features [--guide]` and `mc-test run --features [--section] [--expectation]
+  [--target] [--agent]`, failing the build on a non-zero exit. `--at-bench` stays CLI-only (it needs a terminal).
+- **Code coverage** (docs/ENVIRONMENTS.md §6.2): `--coverage <a.*,b.*>`, or a target's `coverage:`. JaCoCo 0.8.12
+  (sha256-pinned) runs with `classdumpdir` and is dumped and reset after boot and after every case. Each case gets
+  its own `.exec` and `coverage.lines`, and `results.json` gets a `coverage[]` per target, with mixin sources n/a.
+  `mc-test coverage export --ide` and the Gradle task `mcTestCoverageIde` write an `intellij.exec` IntelliJ can open.
+  `RekeyExec.java` moved into the runner's resources.
+- **`mc-test watch --agent <url>`** (docs/MACROS.md §9): judges every macro run on a bench server, including a `/m`
+  typed in game. The agents now report every run, with `startedBy: "command"` for a typed one. Each run is a case with
+  `origin: "bench"`, results.json is rewritten after every run, and the watch reconnects when the server restarts.
+- **`mc-test explore`** (docs/AUTHORING.md, *mc-test explore*): a bench as MCP tools on stdio for an Explore session
+  (FM-G): `macros`, `run_macro` (judged), `observe` (what a player is told after a command), `act`/`menu`/`spawn`,
+  `note`, and `propose`. `propose` is the only write: one new `proposed` expectation, no other line touched
+  (`features/Propose.ts`). It boots the bench from `--matrix/--target` (setup run, a scratch macro folder for
+  `observe`) or uses one with `--agent`. Proved by a real session on MapFactions §2.6: six matches, three proposals,
+  three questions (one a likely MapFactions bug), and nothing written but those proposals.
+- **`--events` takes several sinks** (`stdout,<file>`): each gets every line, and a failed one stops alone. Command
+  Center's features runs keep `<report>/events.ndjson` this way, for Replay.
+- **A `macro` step names its macro as it starts** (`text: "member.accept Bob (as Alice)"` on the step-start), so a live
+  view can say what runs before anything ends.
+- **Fixed: a macro run as an actor judged its checks on its own lines.** The engine's step echo and ✔/✘ go to whoever
+  runs the macro; for an actor that is its told log, so a negated check read its own ✔ (a false red) and a later check
+  could read an earlier one's (a false green). Found by the Explore session on MapFactions §2.6, reproduced on a real
+  server first (`run-macro-mctp.mjs` section 9 failed both ways), fixed in core (`ToldLog.quietly`: nothing the engine
+  shows is recorded), with `MacroRunTest.theEnginesOwnLinesAreNeverEvidenceWhenAnActorRunsTheMacro` (it fails with the
+  fix taken out).
+- **Coverage `excludes:`** beside `includes:` (test code such as `…gametest.*`), on the JaCoCo agent and in the report.
+  MapFactions: 2102/8432 lines (24.9%) instead of 2102/10962 with its gametest classes counted as never-run code.
+- **Proof on real 1.21.1 servers**, every script on NeoForge and Fabric unless noted:
+  - `tests/e2e/run-macro-mctp.mjs`: passing and failing checks, refused commands and requests, stop, pauses, a typed
+    `/m`;
+  - `run-coverage.mjs`: NeoForge, Fabric and `fabric-strip`;
+  - `run-features.mjs`: boot and attach lanes, on NeoForge;
+  - `run-watch.mjs`: a real client types `/m` and the watch, its own process, judges it;
+  - `run-bench-macros.mjs`, still green.
+
+  Unit tests: 389 in the runner; 336 in the protocol (schema sync, 88 files); `agents/core` (`MacroEventsTest`,
+  `ToldLogParityTest`, GuideCheck `--calls`). The CI TypeScript job now builds the agent core jar first (Java 21,
+  Gradle), because `validate-features` runs GuideCheck.
+
 ### 2026-10-16 — spikes: code coverage and runner-judged macros, on NeoForge and Fabric
 - **Coverage spike** (`node tests/e2e/run-coverage.mjs [neoforge|fabric]`): a real 1.21.1 server with the JaCoCo
   0.8.12 agent (tcpserver + `classdumpdir`), dumped and reset after boot and after each of two checks.

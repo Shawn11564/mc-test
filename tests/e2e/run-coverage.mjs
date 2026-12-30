@@ -1,33 +1,30 @@
 #!/usr/bin/env node
 /**
- * Code-coverage spike (feature-map plan, CC spec/40): can JaCoCo tell which mc-test check ran which line of a mod,
- * on each loader? Boots a real 1.21.1 server per lane with a real SUT mod and the JaCoCo agent on the server JVM
- * (`output=tcpserver`, plus `classdumpdir`: a copy of every class exactly as JaCoCo instrumented it). Drives two
- * checks over MCTP as a fake player, dumping + resetting the coverage after boot and after each check, so each check
- * gets its own .exec. Then reports every .exec against the classes from the jar that was deployed:
+ * Per-case code coverage through `mc-test run` (commandcenter spec/50 §3.2, §4.3): can the runner tell which case ran
+ * which line of a mod, on each loader? For each lane this writes an mc-test.yml whose target has
+ * `coverage: { includes }` and `macros:`, and a step file whose two matrix cases each run one check macro as an op
+ * actor; then runs it with the real CLI. The runner puts the JaCoCo agent on the server JVM through the provisioner's
+ * `jvmArgs` (`output=tcpserver` + `classdumpdir`), dumps and resets after boot, after each case and at teardown, and
+ * reports every case against the class dump into results.json. The e2e then checks, from results.json and the files
+ * the run left:
  *
- *   1. JaCoCo instrumented the SUT under the loader's class loading (the boot dump covers the SUT's entry class);
- *   2. the deployed jar's classes are what JaCoCo instrumented (no "does not match" warning), so line numbers hold;
- *   3. attribution: each check covers its own marker lines and NOT the other check's (the negative control);
- *   4. the loader-rewrite hazard: classes the loader rewrites before JaCoCo sees them (Fabric strips @Environment
- *      members from mod classes; mixins edit their targets) can't match their jar, so their coverage vanishes. The
- *      report is run again against `classdumpdir`; that copy must match for every class (the remedy);
- *   5. IntelliJ (Run › Show Coverage Data runs JaCoCo's Analyzer over the module's compiled classes, so only bytes
- *      that ran show): `jacoco/RekeyExec.java` writes `intellij.exec` keyed to the IDE's classes, which must
- *      match every one of them, cover exactly the lines the class dump covers, and leave only stripped methods
- *      behind (they read not run).
+ *   1. both cases ran green, and the boot ran the SUT's entry class (instrumentation works under the loader);
+ *   2. attribution: each case covers its own marker lines and NOT the other case's (the negative control);
+ *   3. the loader-rewrite hazard: against the deployed jar, exactly the classes the loader rewrites don't match
+ *      their execution data (Fabric strips @Environment members), so a jar-based report reads them as not run (a false
+ *      red); results.json, reported against the class dump, has no mismatch on any lane;
+ *   4. classes that never loaded still show (as not run), and mixin sources are n/a, not uncovered;
+ *   5. IntelliJ: `mc-test coverage export --ide <classes>` writes intellij.exec keyed to the IDE's classes, which must
+ *      match every one of them, cover exactly the lines the class dump covers, and leave only stripped methods behind.
  *
  * Lanes:
  *   neoforge      SUT = MapFactions (--sut, default ../MapFactions): `raid start` vs founding a bank + faction.
- *   fabric        SUT = mc-test's own server-fabric agent (a remapped Fabric mod with a mixin and an access widener;
- *                 the only Fabric server mod with source here), plus Fabric API under JaCoCo: `/macro list` vs
- *                 `/actor list`.
- *   fabric-strip  SUT = tests/fixtures/fabric-env-strip (`./gradlew build` there): `Shared` has a client-only
- *                 method Fabric strips on a server, `Plain` has none. `/covfix plain` vs `/covfix shared`.
+ *   fabric        SUT = mc-test's own server-fabric agent (a remapped Fabric mod with a mixin), plus Fabric API under
+ *                 JaCoCo: `/macro list` vs `/actor list`.
+ *   fabric-strip  SUT = tests/fixtures/fabric-env-strip (`./gradlew build` there): `/covfix plain` vs `/covfix shared`.
  *
- * Leaves the .exec files, XML/CSV and an HTML report under .mc-test/coverage-spike/<lane>-<stamp>/. A lane whose SUT
- * or agent jar is missing is an honest skip. The JaCoCo agent goes in through JAVA_TOOL_OPTIONS (no provisioner
- * option yet).
+ * A lane whose SUT, agent jar or sources are missing is an honest skip. Needs the runner built (`npm run build`).
+ * Leaves each run under .mc-test/coverage-e2e/<lane>-<stamp>/.
  *
  *   node tests/e2e/run-coverage.mjs [neoforge|fabric|fabric-strip] [--sut ../MapFactions]   (default: every lane)
  */
@@ -35,30 +32,20 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import WebSocket from "ws";
-import { provisionModded } from "../../packages/runner/dist/provision/ModdedProvisioner.js";
-import { findFreePort } from "../../packages/runner/dist/provision/serverCommon.js";
-import { resolveJavaForMc } from "../../packages/runner/dist/provision/jdk.js";
-import { resolveModrinth } from "../../packages/runner/dist/provision/modrinth.js";
 import { resolveArtifact } from "../../packages/runner/dist/provision/sources.js";
+import { resolveJavaForMc } from "../../packages/runner/dist/provision/jdk.js";
 
 const run = promisify(execFile);
 
-const JACOCO = {
-  agent: {
-    url: "https://repo1.maven.org/maven2/org/jacoco/org.jacoco.agent/0.8.12/org.jacoco.agent-0.8.12-runtime.jar",
-    sha256: "115e8e6e6593ca3a9892dfef695df4d487c706e59e71e64dc0ab95716ee02622",
-  },
-  cli: {
-    url: "https://repo1.maven.org/maven2/org/jacoco/org.jacoco.cli/0.8.12/org.jacoco.cli-0.8.12-nodeps.jar",
-    sha256: "594c01125b84864a7fc5a9efab19b71b7de36b27346863f6d7cd0cd45400ceb0",
-  },
+const JACOCO_CLI = {
+  url: "https://repo1.maven.org/maven2/org/jacoco/org.jacoco.cli/0.8.12/org.jacoco.cli-0.8.12-nodeps.jar",
+  sha256: "594c01125b84864a7fc5a9efab19b71b7de36b27346863f6d7cd0cd45400ceb0",
 };
 const MC = "1.21.1";
+const CLI = resolve("packages/runner/dist/cli.js");
+const CACHE = resolve(".mc-test/cache");
 /** The env-strip fixture mod (tests/fixtures/fabric-env-strip): `./gradlew build` there first. */
 const FIXTURE = resolve("tests/fixtures/fabric-env-strip");
-/** Re-keys an .exec to the classes an IDE compiled, for IntelliJ (see the file). */
-const REKEY = resolve("tests/e2e/jacoco/RekeyExec.java");
 
 const argSut = process.argv.indexOf("--sut");
 const SUT_DIR = resolve(argSut > 0 ? process.argv[argSut + 1] : "../MapFactions");
@@ -71,56 +58,53 @@ function newestJar(dir, re) {
     .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
 }
 
+const FABRIC_API = { modrinth: { project: "fabric-api", loader: "fabric", gameVersion: MC }, as: "fabric-api.jar" };
+
 const LANES = [
   {
     id: "neoforge",
+    agent: "server-neoforge",
     agentJar: "agents/server-neoforge/build/libs/agent-server-neoforge-1.21.1.jar",
     sutJar: () => newestJar(join(SUT_DIR, "build/libs"), /^mapfactions-.*\.jar$/),
     sources: join(SUT_DIR, "src/main/java"),
     ideClasses: join(SUT_DIR, "build/classes/java/main"),
     pkg: "dev/mrshawn/mapfactions",
-    includes: "dev.mrshawn.mapfactions.*",
+    includes: ["dev.mrshawn.mapfactions.*"],
     entry: "MapFactions",
-    mixins: ["mixin/CartographyTableMenuMixin", "mixin/CraftingMenuMixin", "mixin/NoiseChunkMixin"],
-    boot: (o, sutJar) => provisionModded({
-      ...o, loader: "neoforge", mc: MC, loaderVersion: "21.1.234", mods: [{ path: sutJar, as: "mapfactions.jar" }],
-    }),
+    target: (sutJar) => ({ loader: "neoforge", loaderVersion: "21.1.234", mods: [{ path: sutJar, as: "mapfactions.jar" }] }),
     // Check A: a player in no faction tries to start a raid. Check B: found bank Capital, then faction North.
-    checks: [
-      { name: "check-a", commands: ["mapfactions raid start"] },
-      { name: "check-b", commands: ["mapfactions admin bank create Capital", "faction create North Capital"] },
-    ],
+    macros: {
+      "check-a": ["-/mapfactions raid start"],
+      "check-b": ["/mapfactions admin bank create Capital", "/faction create North Capital"],
+    },
     markers: {
       "check-a": [["raid/RaidService.java", "mapfactions.raid.error.not_leader_or_head"]],
       "check-b": [["org/OrgService.java", "\"mapfactions.bank.created\""], ["org/OrgService.java", "\"mapfactions.faction.created\""]],
     },
+    mixins: true,
   },
   {
     id: "fabric",
+    agent: "server-fabric",
     agentJar: "agents/server-fabric/build/libs/agent-server-fabric-1.21.1.jar",
     sutJar: () => resolve("agents/server-fabric/build/libs/agent-server-fabric-1.21.1.jar"), // the agent IS the SUT
     sources: resolve("agents/server-fabric/src/main/java"),
     ideClasses: resolve("agents/server-fabric/build/classes/java/main"),
     pkg: "io/mctest/agent/serverfabric",
-    includes: "io.mctest.agent.serverfabric.*:net.fabricmc.fabric.*",
+    includes: ["io.mctest.agent.serverfabric.*", "net.fabricmc.fabric.*"],
     entry: "McTestServerMod",
-    mixins: ["mappings/mixin/CommandManagerMixin"],
-    fabricApi: true,
-    boot: async (o, _sutJar, fabricApiJar) => provisionModded({
-      ...o, loader: "fabric", mc: MC, loaderVersion: "0.16.5", mods: [{ path: fabricApiJar, as: "fabric-api.jar" }],
-    }),
-    // Check A: list the macros (one macro file is in MCTEST_MACROS). Check B: list the actors (Alice is one).
-    checks: [
-      { name: "check-a", commands: ["macro list"] },
-      { name: "check-b", commands: ["actor list"] },
-    ],
+    target: () => ({ loader: "fabric", loaderVersion: "0.16.5", mods: [FABRIC_API] }),
+    // Check A: list the macros. Check B: list the actors (Alice is one).
+    macros: { "check-a": ["/macro list"], "check-b": ["/actor list"] },
     markers: {
       "check-a": [["mappings/MacroCommands.java", "String needle = filter.toLowerCase(Locale.ROOT);"]],
       "check-b": [["mappings/ActorCommands.java", "\" [session]\""]],
     },
+    mixins: true,
   },
   {
     id: "fabric-strip",
+    agent: "server-fabric",
     agentJar: "agents/server-fabric/build/libs/agent-server-fabric-1.21.1.jar",
     sutJar: () => resolve(FIXTURE, "build/libs/fixture-env-strip-1.21.1.jar"),
     sources: resolve(FIXTURE, "src/main/java"),
@@ -129,21 +113,13 @@ const LANES = [
     ideNotRun: [["Shared.java", "MinecraftClient.getInstance()"]],
     ideNotCarried: ["clientOnly"],
     pkg: "io/mctest/fixture/envstrip",
-    includes: "io.mctest.fixture.envstrip.*",
+    includes: ["io.mctest.fixture.envstrip.*"],
     entry: "EnvStripMod",
-    mixins: [],
     // Shared has a client-only (@Environment(CLIENT)) method that Fabric strips on a dedicated server, so the bytes
     // that run aren't the jar's. Plain has none: the control.
     rewritten: ["Shared"],
-    fabricApi: true,
-    boot: async (o, sutJar, fabricApiJar) => provisionModded({
-      ...o, loader: "fabric", mc: MC, loaderVersion: "0.16.5",
-      mods: [{ path: fabricApiJar, as: "fabric-api.jar" }, { path: sutJar, as: "fixture-env-strip.jar" }],
-    }),
-    checks: [
-      { name: "check-a", commands: ["covfix plain"] },
-      { name: "check-b", commands: ["covfix shared"] },
-    ],
+    target: (sutJar) => ({ loader: "fabric", loaderVersion: "0.16.5", mods: [FABRIC_API, { path: sutJar, as: "fixture-env-strip.jar" }] }),
+    macros: { "check-a": ["/covfix plain"], "check-b": ["/covfix shared"] },
     markers: {
       "check-a": [["Plain.java", "// coverage marker: plain"]],
       "check-b": [["Shared.java", "// coverage marker: shared"]],
@@ -157,34 +133,6 @@ function assert(cond, label) {
   console.log(`  ${cond ? "✓" : "✗"} ${label}`);
   if (!cond) failures.push(`${currentLane}: ${label}`);
   return cond;
-}
-
-function connect(url) {
-  return new Promise((resolveWs, reject) => {
-    const ws = new WebSocket(url, "mctp.v1");
-    const pending = new Map();
-    let nextId = 1;
-    ws.on("message", (data) => {
-      const env = JSON.parse(String(data));
-      if (env.id != null && pending.has(env.id)) {
-        pending.get(env.id)(env);
-        pending.delete(env.id);
-      }
-    });
-    ws.on("open", () => resolveWs({
-      call(method, params) {
-        const id = nextId++;
-        return new Promise((res) => {
-          pending.set(id, res);
-          ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-        });
-      },
-      close() {
-        ws.terminate();
-      },
-    }));
-    ws.on("error", reject);
-  });
 }
 
 /** {ci, mi} for one line of one source file in a JaCoCo XML report; null when the line has no code. */
@@ -212,6 +160,11 @@ function classLines(xml, className) {
 
 const mismatches = (out) => out.split(/\r?\n/).filter((l) => /does not match/i.test(l));
 
+function yaml(value, indent = "") {
+  // Just enough YAML for a generated mc-test.yml / step file: JSON is valid YAML.
+  return `${indent}${JSON.stringify(value, null, 2).split("\n").join(`\n${indent}`)}\n`;
+}
+
 async function runLane(lane) {
   currentLane = lane.id;
   console.log(`\n=== ${lane.id} ${MC} ===`);
@@ -220,196 +173,150 @@ async function runLane(lane) {
   if (!existsSync(lane.agentJar)) return console.log(`SKIP ${lane.id}: ${lane.agentJar} isn't built`);
   if (!existsSync(lane.sources)) return console.log(`SKIP ${lane.id}: no sources at ${lane.sources}`);
 
-  const cacheDir = resolve(".mc-test/cache");
-  const agentJar = await resolveArtifact(JACOCO.agent, join(cacheDir, "jacoco"));
-  const cliJar = await resolveArtifact(JACOCO.cli, join(cacheDir, "jacoco"));
-  const javaPath = await resolveJavaForMc(MC, { cacheDir });
-  const fabricApiJar = lane.fabricApi
-    ? await resolveModrinth({ project: "fabric-api", loader: "fabric", gameVersion: MC }, cacheDir)
-    : undefined;
-  const outDir = resolve(".mc-test/coverage-spike", `${lane.id}-${new Date().toISOString().replace(/[:.]/g, "-")}`);
-  const classDump = join(outDir, "classdump");
-  const instanceDir = join(outDir, "server");
+  const outDir = resolve(".mc-test/coverage-e2e", `${lane.id}-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+  const reportDir = join(outDir, "report");
   const macroDir = join(outDir, "macros");
-  mkdirSync(instanceDir, { recursive: true });
   mkdirSync(macroDir, { recursive: true });
-  writeFileSync(join(macroDir, "spike.macro"), "macro hello who\n  # Says hello.\n  /tellraw {who} \"hello\"\nend\n");
-
-  const gamePort = await findFreePort("127.0.0.1", 25800, 25999);
-  const agentPort = await findFreePort("127.0.0.1", gamePort + 1, 25999);
-  const jacocoPort = await findFreePort("127.0.0.1", 6300, 6399);
-
-  // The server JVM inherits process.env; the JaCoCo CLI runs get an env without the agent, or they'd load it too.
-  const cliEnv = { ...process.env };
-  delete cliEnv.JAVA_TOOL_OPTIONS;
-  const cli = async (...args) => {
-    const { stdout, stderr } = await run(javaPath, ["-jar", cliJar, ...args], { env: cliEnv, maxBuffer: 64 << 20 });
-    return stdout + stderr;
-  };
-  const dump = (name) =>
-    cli("dump", "--address", "127.0.0.1", "--port", String(jacocoPort), "--destfile", join(outDir, `${name}.exec`), "--reset");
-
+  writeFileSync(join(macroDir, "checks.macro"), Object.entries(lane.macros)
+    .map(([name, lines]) => `macro ${name}\n${lines.map((l) => `  ${l}`).join("\n")}\nend\n`).join("\n"));
+  const targetId = `${lane.id}-${MC}`;
+  writeFileSync(join(outDir, "mc-test.yml"), yaml({
+    version: 1,
+    provision: { eulaAccepted: true, bindHost: "127.0.0.1", cacheDir: CACHE, workDir: join(outDir, "run"), keepOnFailure: false },
+    targets: [{
+      id: targetId, mc: MC, driver: "server", agents: [lane.agent], ops: ["Alice"], macros: macroDir,
+      agentSources: { [lane.agent]: { path: resolve(lane.agentJar) } },
+      coverage: { includes: lane.includes },
+      ...lane.target(sutJar),
+    }],
+  }));
+  writeFileSync(join(outDir, "checks.mctest.yml"), yaml({
+    name: "coverage-checks",
+    requires: { benchMacros: true },
+    matrix: { check: { values: Object.keys(lane.macros) } },
+    steps: [{ spawnFakePlayer: { name: "Alice" } }, { macro: { name: "$check", as: "Alice" } }],
+  }));
   console.log(`SUT jar: ${sutJar}\nout: ${outDir}`);
-  const log = [];
-  let server;
-  let client;
-  try {
-    process.env.MCTEST_MACROS = macroDir;
-    process.env.JAVA_TOOL_OPTIONS = `-javaagent:${agentJar}=output=tcpserver,address=127.0.0.1,port=${jacocoPort},`
-      + `includes=${lane.includes},classdumpdir=${classDump}`;
-    server = await lane.boot({
-      bindHost: "127.0.0.1", gamePort, instanceDir, cacheDir, javaPath,
-      agents: [{ name: `server-${lane.id}`, jarPath: resolve(lane.agentJar), port: agentPort }],
-      ops: ["Alice"], eulaAccepted: true, bootTimeoutMs: 300000,
-      onLog: (chunk) => log.push(...String(chunk).split(/\r?\n/)),
-    }, sutJar, fabricApiJar);
-    delete process.env.JAVA_TOOL_OPTIONS;
-    assert(log.some((l) => l.includes("Picked up JAVA_TOOL_OPTIONS")), "the server JVM picked up the JaCoCo agent");
-    await dump("boot");
 
-    client = await connect(server.agentEndpoints[0]?.url ?? `ws://127.0.0.1:${agentPort}/mctp`);
-    const created = await client.call("session.create", {
-      protocolVersion: "1.0",
-      client: { name: "coverage-spike", version: "0.1.0", lang: "ts" },
-      requiredCapabilities: ["fakePlayers"],
-    });
-    const sid = created.result?.sessionId;
-    if (!sid) throw new Error(`session.create failed: ${JSON.stringify(created.error ?? created)}`);
-    const spawned = await client.call("player.spawnFake", { sessionId: sid, name: "Alice" });
-    if (!spawned.result?.ok) throw new Error(`spawnFake failed: ${JSON.stringify(spawned.error ?? spawned)}`);
-    // Join listeners may run on later ticks; give them a moment, then file them under neither check.
-    await new Promise((r) => setTimeout(r, 1000));
-    await dump("spawn");
-    for (const check of lane.checks) {
-      for (const command of check.commands) {
-        // player.act runs the command on the server thread and answers after it ran, so the dump sees its hits.
-        const r = await client.call("player.act", { sessionId: sid, name: "Alice", verb: "command", args: { command } });
-        if (!r.result?.ok) throw new Error(`/${command} failed: ${JSON.stringify(r.error ?? r)}`);
-      }
-      await dump(check.name);
-    }
-  } finally {
-    delete process.env.JAVA_TOOL_OPTIONS;
-    delete process.env.MCTEST_MACROS;
-    client?.close();
-    await server?.stop().catch(() => {});
-  }
+  // The run itself: the real CLI, nothing in the environment (no JAVA_TOOL_OPTIONS).
+  const env = { ...process.env };
+  delete env.JAVA_TOOL_OPTIONS;
+  const cli = await run(process.execPath, [CLI, "run", join(outDir, "checks.mctest.yml"), "--matrix", join(outDir, "mc-test.yml"),
+    "--target", targetId, "--out", reportDir], { env, maxBuffer: 64 << 20 }).catch((e) => e);
+  const console_ = `${cli.stdout ?? ""}${cli.stderr ?? ""}`;
+  writeFileSync(join(outDir, "cli.log"), console_);
+  const resultsPath = join(reportDir, "results.json");
+  if (!assert(existsSync(resultsPath), `mc-test run wrote results.json (exit ${cli.code ?? 0}; log in cli.log)`)) return;
+  const results = JSON.parse(readFileSync(resultsPath, "utf8"));
+  const caseOf = (check) => results.cases.find((c) => c.id === `coverage-checks[check=${check}]@${targetId}`);
+  const cov = results.coverage?.find((c) => c.target === targetId);
 
-  // The SUT's classes as deployed (not build/classes), extracted from its jar with the JDK's jar tool.
-  const classesDir = join(outDir, "classes");
-  mkdirSync(classesDir, { recursive: true });
-  const props = await run(javaPath, ["-XshowSettings:properties", "-version"], { env: cliEnv });
-  const javaHome = (props.stdout + props.stderr).match(/^\s*java\.home = (.+)$/m)?.[1]?.trim();
-  await run(join(javaHome, "bin", process.platform === "win32" ? "jar.exe" : "jar"), ["xf", sutJar, lane.pkg],
-    { cwd: classesDir, env: cliEnv });
-  const names = ["boot", "spawn", ...lane.checks.map((c) => c.name)];
-  await cli("merge", ...names.map((n) => join(outDir, `${n}.exec`)), "--destfile", join(outDir, "all.exec"));
-  const report = async (name, classfiles, tag) => {
-    const out = await cli("report", join(outDir, `${name}.exec`), ...classfiles.flatMap((c) => ["--classfiles", c]),
-      "--sourcefiles", lane.sources, "--xml", join(outDir, `${tag}.xml`));
-    return { out, xml: readFileSync(join(outDir, `${tag}.xml`), "utf8") };
-  };
-  // Two readings of the same .exec: against the jar as deployed, and against classdumpdir (the bytes JaCoCo saw).
-  const vsJar = {};
-  const reports = {};
-  for (const n of [...names, "all"]) {
-    vsJar[n] = await report(n, [classesDir], `${n}-vs-jar`);
-    reports[n] = await report(n, [classDump], n);
-  }
-  await cli("report", join(outDir, "all.exec"), "--classfiles", classDump, "--sourcefiles", lane.sources,
-    "--html", join(outDir, "html"));
+  console.log("--- the run ---");
+  assert(Object.keys(lane.macros).every((c) => caseOf(c)?.status === "pass"),
+    `both check cases are green (${Object.keys(lane.macros).map((c) => `${c}=${caseOf(c)?.status}`).join(", ")})`);
+  if (!assert(cov != null, "results.json has the target's coverage")) return;
+  assert(/^jacoco /.test(cov.tool) && cov.includes.join() === lane.includes.join(), `coverage is JaCoCo over ${cov.includes.join(", ")}`);
+  assert(Object.keys(lane.macros).every((c) => caseOf(c)?.coverage?.exec && existsSync(join(reportDir, caseOf(c).coverage.exec))),
+    "every case has its own .exec on disk");
+  assert(cov.mismatches.length === 0, `against classdumpdir, every class matches its execution data (${cov.mismatches.length} mismatches)`);
+  const entryFile = `${lane.pkg}/${lane.entry}.java`;
+  assert((cov.files[entryFile]?.covered.length ?? 0) > 0, `the run covers the SUT's entry class ${lane.entry} (${cov.files[entryFile]?.covered.length ?? 0} lines)`);
 
-  console.log("--- the loader-rewrite hazard ---");
-  const dumped = existsSync(classDump) ? readdirSync(classDump, { recursive: true }).filter((f) => String(f).endsWith(".class")).length : 0;
-  assert(dumped > 0, `classdumpdir holds the instrumented classes (${dumped})`);
-  const rewritten = [...new Set(Object.values(vsJar).flatMap((r) => mismatches(r.out))
-    .map((l) => l.match(/class (\S+) /)?.[1]).filter(Boolean))].sort();
-  const expected = (lane.rewritten ?? []).map((c) => `${lane.pkg}/${c}`).sort();
-  assert(rewritten.join() === expected.join(), expected.length
-    ? `against the jar, exactly the rewritten SUT classes don't match: ${rewritten.join(", ") || "none"}`
-    : `against the jar, every SUT class matches (the loader ran the jar's bytes)${rewritten.length ? `: ${rewritten.join(", ")}` : ""}`);
-  const dumpMis = Object.values(reports).flatMap((r) => mismatches(r.out));
-  assert(dumpMis.length === 0, `against classdumpdir, every class matches (${dumpMis.length} mismatches)`);
-  if (fabricApiJar && lane.includes.includes("net.fabricmc")) {
-    const api = await report("all", [fabricApiJar], "fabric-api-vs-jar");
-    const apiMis = mismatches(api.out);
-    console.log(`  Fabric API against its jar: ${apiMis.length} class(es) don't match`);
-    for (const l of apiMis.slice(0, 4)) console.log(`    ${l.trim()}`);
-  }
-
-  console.log("--- instrumentation ---");
-  const entry = classLines(reports.boot.xml, `${lane.pkg}/${lane.entry}`);
-  assert(entry != null && entry.covered > 0, `boot covers the SUT's entry class ${lane.entry} (${entry ? `${entry.covered} lines` : "absent"})`);
-
-  console.log("--- attribution, per check (against classdumpdir) ---");
+  console.log("--- attribution, per case (results.json) ---");
   const marks = Object.entries(lane.markers).flatMap(([owner, list]) => list.map(([file, needle]) => {
     const lines = readFileSync(join(lane.sources, lane.pkg, file), "utf8").split(/\r?\n/);
     const nr = lines.findIndex((l) => l.includes(needle)) + 1;
     if (nr === 0) throw new Error(`${needle} not found in ${file}`);
     const slash = file.lastIndexOf("/");
-    return { owner, file, nr, pkg: `${lane.pkg}${slash < 0 ? "" : `/${file.slice(0, slash)}`}`, base: file.slice(slash + 1),
-      cls: `${lane.pkg}/${file.replace(/\.java$/, "")}` };
+    return { owner, file, nr, source: `${lane.pkg}/${file}`, pkg: `${lane.pkg}${slash < 0 ? "" : `/${file.slice(0, slash)}`}`,
+      base: file.slice(slash + 1), cls: `${lane.pkg}/${file.replace(/\.java$/, "")}` };
   }));
-  const at = (r, m) => lineCoverage(r.xml, m.pkg, m.base, m.nr);
-  const shown = (c) => (c ? `ci=${c.ci} mi=${c.mi}` : "no code");
-  for (const check of lane.checks) {
+  for (const check of Object.keys(lane.macros)) {
+    const lines = caseOf(check)?.coverage?.lines ?? {};
     for (const m of marks) {
-      const c = at(reports[check.name], m);
-      if (m.owner === check.name) assert(c?.ci > 0, `${check.name} covers ${m.base}:${m.nr} [${shown(c)}]`);
-      else assert(c != null && c.ci === 0, `${check.name} does NOT cover ${m.base}:${m.nr} [${shown(c)}]`);
+      const hit = (lines[m.source] ?? []).includes(m.nr);
+      if (m.owner === check) assert(hit, `${check} covers ${m.base}:${m.nr}`);
+      else assert(!hit && (cov.files[m.source]?.lines ?? []).includes(m.nr), `${check} does NOT cover ${m.base}:${m.nr} (a line with code)`);
     }
   }
-  for (const m of marks.filter((mk) => rewritten.includes(mk.cls))) {
-    const jarSide = at(vsJar[m.owner], m);
-    assert(!(jarSide?.ci > 0), `against the jar, ${m.base}:${m.nr} reads NOT covered [${shown(jarSide)}]: the false red classdumpdir fixes`);
+
+  console.log("--- never-loaded classes and mixins ---");
+  const notRun = Object.entries(cov.files).filter(([, f]) => f.covered.length === 0 && f.lines.length > 0).length;
+  console.log(`  ${Object.keys(cov.files).length} source files, ${notRun} never run; ${cov.lines.covered}/${cov.lines.total} lines`);
+  if (lane.mixins) {
+    assert(cov.na.length > 0 && cov.na.every((s) => !(s in cov.files)),
+      `mixin sources are n/a, not uncovered (${cov.na.length}, e.g. ${cov.na.slice(0, 2).join(", ")})`);
   }
 
-  console.log("--- IntelliJ (Run > Show Coverage Data) ---");
-  // IntelliJ runs JaCoCo's Analyzer over the module's compiled classes, so a class only shows coverage when those
-  // bytes are the ones that ran. Re-keying carries the hits onto the IDE's classes method by method.
+  // The loader-rewrite hazard, independently of the runner: the same execs reported against the jar as deployed.
+  console.log("--- the loader-rewrite hazard (against the deployed jar) ---");
+  const cliJar = await resolveArtifact(JACOCO_CLI, join(CACHE, "jacoco"));
+  const javaPath = await resolveJavaForMc(MC, { cacheDir: CACHE });
+  const jacoco = async (...args) => {
+    const r = await run(javaPath, ["-jar", cliJar, ...args], { env, maxBuffer: 64 << 20 });
+    return r.stdout + r.stderr;
+  };
+  const classesDir = join(outDir, "jar-classes");
+  mkdirSync(classesDir, { recursive: true });
+  const props = await run(javaPath, ["-XshowSettings:properties", "-version"], { env });
+  const javaHome = (props.stdout + props.stderr).match(/^\s*java\.home = (.+)$/m)?.[1]?.trim();
+  await run(join(javaHome, "bin", process.platform === "win32" ? "jar.exe" : "jar"), ["xf", sutJar, lane.pkg], { cwd: classesDir, env });
+  const allExec = join(reportDir, cov.exec);
+  const dumps = cov.classdump.map((d) => join(reportDir, d));
+  const report = async (exec, classfiles, tag) => {
+    const out = await jacoco("report", exec, ...classfiles.flatMap((c) => ["--classfiles", c]), "--sourcefiles", lane.sources,
+      "--xml", join(outDir, `${tag}.xml`));
+    return { out, xml: readFileSync(join(outDir, `${tag}.xml`), "utf8") };
+  };
+  const vsJar = await report(allExec, [classesDir], "all-vs-jar");
+  const vsDump = await report(allExec, dumps, "all-vs-dump");
+  const rewritten = [...new Set(mismatches(vsJar.out).map((l) => l.match(/class (\S+) /)?.[1]).filter(Boolean))]
+    .filter((c) => c.startsWith(`${lane.pkg}/`)).sort();
+  const expected = (lane.rewritten ?? []).map((c) => `${lane.pkg}/${c}`).sort();
+  assert(rewritten.join() === expected.join(), expected.length
+    ? `against the jar, exactly the rewritten SUT classes don't match: ${rewritten.join(", ") || "none"}`
+    : `against the jar, every SUT class matches (the loader ran the jar's bytes)${rewritten.length ? `: ${rewritten.join(", ")}` : ""}`);
+  assert(mismatches(vsDump.out).length === 0, "against the run's class dumps, every class matches");
+  for (const m of marks.filter((mk) => rewritten.includes(mk.cls))) {
+    const caseExec = join(reportDir, caseOf(m.owner).coverage.exec);
+    const jarSide = lineCoverage((await report(caseExec, [classesDir], `${m.owner}-vs-jar`)).xml, m.pkg, m.base, m.nr);
+    const hit = (caseOf(m.owner).coverage.lines[m.source] ?? []).includes(m.nr);
+    assert(!(jarSide?.ci > 0) && hit,
+      `${m.base}:${m.nr} reads NOT covered against the jar [ci=${jarSide?.ci ?? "-"}] but covered in results.json: the false red classdumpdir fixes`);
+  }
+
+  console.log("--- IntelliJ (mc-test coverage export --ide) ---");
   if (!lane.ideClasses || !existsSync(lane.ideClasses)) {
     console.log(`  skipped: no IDE classes at ${lane.ideClasses}`);
-  } else {
-    const raw = await report("all", [lane.ideClasses], "all-vs-ide");
-    console.log(`  as recorded, ${mismatches(raw.out).length} of the IDE's classes don't match what ran`);
-    const ideExec = join(outDir, "intellij.exec");
-    const rk = await run(javaPath, ["-cp", cliJar, REKEY, join(outDir, "all.exec"), classDump, lane.ideClasses, ideExec],
-      { env: cliEnv });
-    for (const l of rk.stdout.trim().split(/\r?\n/)) console.log(`  ${l.trim()}`);
-    const ide = await cli("report", ideExec, "--classfiles", lane.ideClasses, "--sourcefiles", lane.sources,
-      "--xml", join(outDir, "intellij.xml"));
-    const ideXml = readFileSync(join(outDir, "intellij.xml"), "utf8");
-    assert(mismatches(ide).length === 0, `the re-keyed .exec matches every IDE class (${mismatches(ide).length} mismatches)`);
-    const notCarried = rk.stdout.split(/\r?\n/).flatMap((l) => l.match(/so not run: (.+)$/)?.[1].split(", ") ?? []);
-    const wantNotCarried = lane.ideNotCarried ?? [];
-    assert([...new Set(notCarried)].sort().join() === [...wantNotCarried].sort().join(),
-      `only the stripped methods are left behind (${notCarried.join(", ") || "none"})`);
-    // Nothing that ran may go missing: per SUT class, the IDE view covers exactly the lines the class dump covers.
-    const lost = [...reports.all.xml.matchAll(/<class name="([^"]+)"/g)].map((m) => m[1])
-      .filter((cls) => cls.startsWith(`${lane.pkg}/`))
-      .map((cls) => ({ cls, dump: classLines(reports.all.xml, cls)?.covered ?? 0, ide: classLines(ideXml, cls)?.covered ?? 0 }))
-      .filter((c) => c.dump !== c.ide);
-    assert(lost.length === 0, `every SUT class covers the same lines in the IDE as in the class dump${lost.length ? `: ${lost.slice(0, 4).map((c) => `${c.cls} ${c.dump}→${c.ide}`).join(", ")}` : ""}`);
-    for (const m of marks) {
-      const c = at({ xml: ideXml }, m);
-      assert(c?.ci > 0, `in the IDE's classes, ${m.base}:${m.nr} reads covered [${shown(c)}]`);
-    }
-    for (const [file, needle] of lane.ideNotRun ?? []) {
-      const nr = readFileSync(join(lane.sources, lane.pkg, file), "utf8").split(/\r?\n/).findIndex((l) => l.includes(needle)) + 1;
-      const c = lineCoverage(ideXml, lane.pkg, file, nr);
-      assert(c != null && c.ci === 0 && c.mi > 0, `in the IDE's classes, the stripped ${file}:${nr} reads not run [${shown(c)}]`);
-    }
-    console.log(`  open in IntelliJ: ${ideExec}`);
+    return;
   }
-
-  console.log("--- information ---");
-  const total = vsJar.all.xml.match(/<counter type="LINE" missed="(\d+)" covered="(\d+)"\/>\s*<counter type="COMPLEXITY"[^>]*\/>\s*<counter type="METHOD"[^>]*\/>\s*<counter type="CLASS"[^>]*\/>\s*<\/report>/);
-  if (total) console.log(`  whole run: ${total[2]} of ${Number(total[1]) + Number(total[2])} SUT lines executed`);
-  for (const mixin of lane.mixins) {
-    const c = classLines(vsJar.all.xml, `${lane.pkg}/${mixin}`);
-    console.log(`  mixin ${mixin}: ${c ? `${c.covered}/${c.missed + c.covered} lines` : "not in report"}`);
+  const ideExec = join(outDir, "intellij.exec");
+  const exp = await run(process.execPath, [CLI, "coverage", "export", "--ide", lane.ideClasses, "--report", reportDir, "--out", ideExec,
+    "--target", targetId], { env }).catch((e) => e);
+  const expOut = `${exp.stdout ?? ""}${exp.stderr ?? ""}`;
+  for (const l of expOut.trim().split(/\r?\n/)) console.log(`  ${l.trim()}`);
+  if (!assert(existsSync(ideExec), "mc-test coverage export wrote intellij.exec")) return;
+  const ide = await report(ideExec, [lane.ideClasses], "intellij");
+  assert(mismatches(ide.out).length === 0, `the re-keyed .exec matches every IDE class (${mismatches(ide.out).length} mismatches)`);
+  const notCarried = expOut.split(/\r?\n/).flatMap((l) => l.match(/so not run: (.+)$/)?.[1].split(", ") ?? []);
+  assert([...new Set(notCarried)].sort().join() === [...(lane.ideNotCarried ?? [])].sort().join(),
+    `only the stripped methods are left behind (${notCarried.join(", ") || "none"})`);
+  // Nothing that ran may go missing: per SUT class, the IDE view covers exactly the lines the class dump covers.
+  const lost = [...vsDump.xml.matchAll(/<class name="([^"]+)"/g)].map((m) => m[1])
+    .filter((cls) => cls.startsWith(`${lane.pkg}/`))
+    .map((cls) => ({ cls, dump: classLines(vsDump.xml, cls)?.covered ?? 0, ide: classLines(ide.xml, cls)?.covered ?? 0 }))
+    .filter((c) => c.dump !== c.ide);
+  assert(lost.length === 0, `every SUT class covers the same lines in the IDE as in the class dump${lost.length ? `: ${lost.slice(0, 4).map((c) => `${c.cls} ${c.dump}→${c.ide}`).join(", ")}` : ""}`);
+  for (const m of marks) {
+    const c = lineCoverage(ide.xml, m.pkg, m.base, m.nr);
+    assert(c?.ci > 0, `in the IDE's classes, ${m.base}:${m.nr} reads covered [ci=${c?.ci ?? "-"}]`);
   }
-  console.log(`  report: ${join(outDir, "html", "index.html")}`);
+  for (const [file, needle] of lane.ideNotRun ?? []) {
+    const nr = readFileSync(join(lane.sources, lane.pkg, file), "utf8").split(/\r?\n/).findIndex((l) => l.includes(needle)) + 1;
+    const c = lineCoverage(ide.xml, lane.pkg, file, nr);
+    assert(c != null && c.ci === 0 && c.mi > 0, `in the IDE's classes, the stripped ${file}:${nr} reads not run`);
+  }
+  console.log(`  open in IntelliJ: ${ideExec}`);
 }
 
 async function main() {
@@ -418,7 +325,7 @@ async function main() {
     console.log(`\nFAILED (${failures.length}): ${failures.join("; ")}`);
     process.exit(1);
   }
-  console.log("\nCoverage spike PASSED");
+  console.log("\nCoverage through mc-test run PASSED");
 }
 
 main().catch((e) => {

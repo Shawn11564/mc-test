@@ -1,0 +1,42 @@
+# Assisted world preparation followed by actual actor commands and a checked land claim.
+# deed.buy maps/appraises/funds the purchase using the existing project's helper macros.
+# The report preserves those helper commands; this lane's coverage includes that assistance.
+macro exploration.claim who=Alice area=A x=384 y=-60 z=256
+  run deed.buy {who} {area}
+  /actor {who} hotbar 1
+  # go uses /spreadplayers; an exploration replay needs an exact endpoint in this area.
+  # The pilot matrix uses a superflat world. Direct teleport also loads the destination chunk;
+  # querying its height before teleporting can fail after the map helper unloads that area.
+  /tp {who} {x} {y} {z}
+  /actor {who} cmd mapfactions claim
+  expect {who} told "Claimed the map area"
+end
+
+# Connected-client setup only. No fake player acts for Alice or Bob.
+macro exploration.connected.bench
+  /execute positioned 112 -60 0 run mapfactions admin bank create Capital
+  /gamerule doDaylightCycle false
+  /gamerule doWeatherCycle false
+  /time set day
+  /tp Alice 384 -60 256
+  /tp Bob 112 -60 4
+  /gamemode survival Alice
+  /item replace entity Alice hotbar.0 with minecraft:map
+end
+
+macro exploration.connected.stock
+  wait 10s
+  /execute as Alice run mapfactions admin appraise Capital
+  /give Alice minecraft:emerald 128
+  /gamemode creative Alice
+  /tp Alice 112 -60 0
+end
+
+macro exploration.connected.smoke
+  /execute positioned 112 -60 0 run mapfactions admin bank create Capital
+  /gamerule doDaylightCycle false
+  /gamerule doWeatherCycle false
+  /time set day
+  /tp Alice 112 -60 0
+  /tp Bob 112 -60 4
+end
