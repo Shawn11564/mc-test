@@ -35,13 +35,24 @@ mc-test dev stop                              # or 30 idle minutes
 | `dev test <files…>` or `--features` | Runs checks on the live server with `run`'s engine and reports. `--reset auto\|clean\|none`. |
 | `dev apply` | Runs the build, compares every loaded jar with the one on disk by SHA-256, and restarts the side(s) that differ. `--build "<cmd>"`, `--no-build`. |
 | `dev restart --side server\|client\|both` | Restarts without building. A server restart is always clean: fresh world, player data and plugin data. |
-| `dev reset [--clean]` | Goes back to a known state now. |
+| `dev reset [--clean]` | Goes back to a known state now. `--clean` restarts the server, and the client if a check used it. |
 | `dev reconnect` | Puts the rendered client back in the world. |
 | `dev status [--json]`, `dev logs [--side server\|client\|session]`, `dev stop` | |
 
 Exit codes: 0 worked, 1 a check or build failed (or a side is down), 2 refused.
 
 With several sessions in one folder, pass `--session <name>`.
+
+## Modded targets
+
+Sessions work the same on Fabric, NeoForge and Forge: that loader's own server, its rendered client on Paper, or both
+together. A mod in both `mods` and `clientMods` restarts both sides when it changes.
+
+- Probes and reset fixtures come from the mod's own `McTestStateProvider` and `McTestFixtureProvider`, found through
+  `META-INF/services`. Without one, probe a block (`{ block: { x, y, z } }`).
+- Rendered NeoForge and Forge clients need `MC_TEST_RENDERED_LOADERS=neoforge,forge` when the session starts.
+- A Forge or NeoForge server without a rendered client takes `driver: server`: the headless bot can't join it. Its checks
+  read server state only.
 
 ## What each result means
 
@@ -73,7 +84,12 @@ players have left, and the probes then decide. A fixture that fails also means a
 
 It checks the probes, loose entities (also those saved in unloaded chunks) and player data. It does **not** compare
 the terrain, scoreboards, gamerules or time, and it can't know about plugin state no probe reads. Probe what your
-checks change, or use `--reset clean`. Every reset is a clean restart when:
+checks change, or use `--reset clean`.
+
+A rendered client keeps running through every reset except `--reset clean` and `dev reset --clean`, so its mods keep what
+they hold in memory, and the `dev session:` note says so. A mod should forget it on disconnect.
+
+Every reset is a clean restart when:
 
 - the target has no `dev.probes`, or a probe can't be read on a clean boot;
 - the clean world itself has entities (named in the server log); the ten crystals of a new End don't count;
@@ -103,4 +119,6 @@ On Linux a session starts its own Xvfb for a rendered client, never the caller's
 - `packages/runner/test/devSession.test.ts`: lifecycle, resets, restarts and the endpoint, on a stand-in server process.
 - `tests/e2e/run-dev-session.mjs`, `run-dev-restart.mjs --lane=server|client`, `run-dev-reset.mjs [--mc=1.21.1]`: the same on real
   servers, with controls that must fail. Prerequisites are in `tests/e2e/dev/harness.mjs`. They can run side by side.
+- `tests/e2e/run-dev-modded.mjs --loader=fabric|neoforge|forge [--client|--bot]`: the same on modded servers, with a small mod that
+  needs only a JDK to build (`tests/e2e/dev/server-mod`). `run-dev-restart.mjs --lane=client` takes `--loader` too.
 - `tests/e2e/measure-dev-session.mjs`: edit-to-result time on a copy of a real project, fresh runs against a session.

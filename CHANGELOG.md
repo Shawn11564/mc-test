@@ -10,6 +10,19 @@ All notable changes to this project are recorded here. The format is based on
 
 ## [Unreleased]
 
+### 2026-12-30 — dev sessions on modded targets
+- **Checked**: `mc-test dev` on Fabric, NeoForge and Forge servers and rendered clients (`tests/e2e/run-dev-modded.mjs`,
+  `run-dev-restart.mjs --lane=client --loader=…`). What that turned up is fixed below.
+- **Fixed (all agents)**: an agent's answer could stay unsent for up to 60 s, on any target and in `mc-test run` too. The
+  WebSocket library can lose a queued write; the agent now asks again. Rebuild the agents. Check: `LostWriteTest`.
+- **Fixed (client-forge)**: `world.join` reported success when the client never got into a world, and could return while
+  the terrain screen was still open. It now waits for both and fails with `WORLD_NOT_READY`, as on Fabric and NeoForge.
+- **Fixed (all rendered clients)**: in a dev session, `waitForChat` could match a line from an earlier check, so a check
+  that should fail passed. A client now forgets earlier chat when it joins.
+- **Fixed (dev sessions)**: `--reset clean` and `dev reset --clean` left a used client running, with whatever its mods
+  remembered. They now restart it, and any other reset says that the client kept running.
+- **Fixed (client-neoforge)**: joining from inside a world waited 2 minutes first.
+
 ### 2026-12-30 — the headless bot mines at a player's speed
 - **Fixed**: `attackBlock` with `breakBlock` took 4.6 s for iron ore with an iron pickaxe, or 22.6 s when the bot had just
   been teleported; a player takes 0.75 s. From Minecraft 1.20.5, minecraft-data gives about 80 ore and metal blocks no
