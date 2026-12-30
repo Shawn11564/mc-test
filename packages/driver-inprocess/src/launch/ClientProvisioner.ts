@@ -132,14 +132,35 @@ async function fetchJson<T>(f: typeof fetch, url: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-/** Download `url` → `dest` (cached: skips if present). Streams to a temp file then renames. */
-async function download(f: typeof fetch, url: string, dest: string): Promise<void> {
+const DOWNLOAD_ATTEMPTS = 4;
+
+/**
+ * Download `url` → `dest` (cached: skips if present). Streams to a temp file then renames.
+ * A client is thousands of files, so a dropped connection or a server error is tried again;
+ * a refusal (4xx) is not.
+ */
+export async function download(f: typeof fetch, url: string, dest: string, retryDelayMs = 500): Promise<void> {
   if (existsSync(dest) && statSync(dest).size > 0) return; // cache hit
   mkdirSync(dirname(dest), { recursive: true });
-  const res = await f(url, { redirect: "follow" });
-  if (!res.ok || !res.body) throw new Error(`DOWNLOAD_FAILED: HTTP ${res.status} for ${url}`);
   const tmp = `${dest}.part`;
-  await pipeline(Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]), createWriteStream(tmp));
+  for (let attempt = 1; ; attempt++) {
+    let refused = false;
+    try {
+      const res = await f(url, { redirect: "follow" });
+      if (!res.ok || !res.body) {
+        refused = res.status < 500 && res.status !== 429;
+        throw new Error(`HTTP ${res.status}`);
+      }
+      await pipeline(Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]), createWriteStream(tmp));
+      break;
+    } catch (error) {
+      if (refused || attempt >= DOWNLOAD_ATTEMPTS) {
+        const cause = error instanceof Error && error.cause ? ` (${String(error.cause)})` : "";
+        throw new Error(`DOWNLOAD_FAILED: ${error instanceof Error ? error.message : String(error)}${cause} for ${url}`, { cause: error });
+      }
+      await new Promise((res) => setTimeout(res, retryDelayMs * attempt));
+    }
+  }
   rmSync(dest, { force: true });
   // node:fs rename via copy+unlink to avoid cross-device issues is overkill here; use renameSync.
   (await import("node:fs")).renameSync(tmp, dest);

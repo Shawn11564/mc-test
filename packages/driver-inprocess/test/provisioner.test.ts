@@ -4,7 +4,7 @@
  * "downloads" the client jar/libraries/natives, extracts the natives, stages the
  * SUT mod + client agent jar into a fresh `mods/`, and returns a ResolvedClient.
  */
-import { describe, it, expect } from "vitest";
+import { afterAll, beforeAll, describe, it, expect } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -61,6 +61,22 @@ function makeFetch(): typeof fetch {
     throw new Error(`unexpected fetch: ${u}`);
   }) as typeof fetch;
 }
+
+// A run without its own `cacheDir` writes these fixtures into the real client cache, where the
+// next rendered client reads them as Minecraft's. Point home at a temp dir and check it stays empty.
+const home = { HOME: process.env["HOME"], USERPROFILE: process.env["USERPROFILE"] };
+let fakeHome: string;
+beforeAll(() => {
+  fakeHome = mkdtempSync(join(tmpdir(), "mctp-home-"));
+  process.env["HOME"] = process.env["USERPROFILE"] = fakeHome;
+});
+afterAll(() => {
+  for (const [key, value] of Object.entries(home)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  expect(existsSync(join(fakeHome, ".mc-test"))).toBe(false);
+});
 
 describe("provisionClient (injected fetch)", () => {
   it("launches a pinned warm NeoForge client without refetching Minecraft metadata", async () => {
@@ -165,17 +181,17 @@ describe("provisionClient (injected fetch)", () => {
     // provisioner throws an UNSUPPORTED_TARGET the runner maps to an honest SKIP
     // (not the old hard UNSUPPORTED_LOADER crash that surfaced as a RED).
     await expect(
-      provisionClient({ mc: "1.21.1", loader: "forge", fetchImpl: makeFetch() }),
+      provisionClient({ mc: "1.21.1", loader: "forge", cacheDir: mkdtempSync(join(tmpdir(), "mctp-skip-")), fetchImpl: makeFetch() }),
     ).rejects.toThrow(/UNSUPPORTED_TARGET.*forge.*CI-gated/s);
     // The honest skip names the opt-in env var and the resolved installer url.
     await expect(
-      provisionClient({ mc: "1.21.1", loader: "neoforge", fetchImpl: makeFetch() }),
+      provisionClient({ mc: "1.21.1", loader: "neoforge", cacheDir: mkdtempSync(join(tmpdir(), "mctp-skip-")), fetchImpl: makeFetch() }),
     ).rejects.toThrow(/MC_TEST_RENDERED_LOADERS=neoforge/);
   });
 
   it("an unknown loader honest-skips (UNSUPPORTED_TARGET), never crashes", async () => {
     await expect(
-      provisionClient({ mc: "1.21.1", loader: "vanilla", fetchImpl: makeFetch() }),
+      provisionClient({ mc: "1.21.1", loader: "vanilla", cacheDir: mkdtempSync(join(tmpdir(), "mctp-skip-")), fetchImpl: makeFetch() }),
     ).rejects.toThrow(/UNSUPPORTED_TARGET.*fabric\/quilt\/forge\/neoforge/s);
   });
 
