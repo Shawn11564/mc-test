@@ -1,0 +1,31 @@
+# Mines three iron ores, each right after a teleport one block up, so the bot starts in the air.
+# `run-world-interaction.mjs` checks how long each `attackBlock` took; the last step, that they are gone.
+name: mining-speed
+requires: { command: true, chat: true, worldInteraction: true }
+steps:
+  - join: { username: Tester }
+  - command: "gamemode survival"
+  - command: "fill 2 -60 1 2 -60 3 minecraft:iron_ore"
+  - waitForChat: { contains: "Successfully filled 3", timeoutMs: 5000 }
+  - command: "give @s minecraft:iron_pickaxe"
+  - waitForChat: { contains: "Gave 1", timeoutMs: 5000 }
+  - setHeldItem: minecraft:iron_pickaxe
+  - wait: 1500 # the bot needs its chunk before it can mine
+
+  - command: "tp @s 0.5 -59 1.5"
+  - command: "say MINE_1"
+  - waitForChat: { contains: "MINE_1", timeoutMs: 5000 }
+  - attackBlock: { pos: { x: 2, y: -60, z: 1 }, face: up, breakBlock: true }
+
+  - command: "tp @s 0.5 -59 2.5"
+  - command: "say MINE_2"
+  - waitForChat: { contains: "MINE_2", timeoutMs: 5000 }
+  - attackBlock: { pos: { x: 2, y: -60, z: 2 }, face: up, breakBlock: true }
+
+  - command: "tp @s 0.5 -59 3.5"
+  - command: "say MINE_3"
+  - waitForChat: { contains: "MINE_3", timeoutMs: 5000 }
+  - attackBlock: { pos: { x: 2, y: -60, z: 3 }, face: up, breakBlock: true }
+
+  - command: "execute if blocks 2 -60 1 2 -60 3 2 -50 1 all run say ALL_MINED"
+  - waitForChat: { contains: "ALL_MINED", timeoutMs: 5000 }

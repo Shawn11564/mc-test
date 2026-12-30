@@ -29,6 +29,7 @@ import { primaryVia, resolveSelector } from "./primitives/selectorResolve.js";
 import { runCommand, sendChat, waitForChat, type ChatRecord } from "./primitives/world.js";
 import {
   attackBlock,
+  fixToolSpeeds,
   FACE_VECTORS,
   look,
   move,
@@ -289,6 +290,7 @@ export class HeadlessDriver {
 
     const bot = createBot({ host, port, username, version: this.mcVersion, auth: "offline" });
     trackStateId(bot);
+    bot.once("inject_allowed", () => fixToolSpeeds((bot as unknown as { registry: Parameters<typeof fixToolSpeeds>[0] }).registry));
     this.bot = bot;
     bot.on("messagestr", (msg: string) => {
       this.chat.push({ seq: this.chatSeq++, plain: msg });

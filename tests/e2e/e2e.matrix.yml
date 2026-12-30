@@ -56,6 +56,15 @@ targets:
     ops: [Tester]
     world: { ref: regions-world }
 
+  # The same on 1.21.1, whose block data gives ore no tool speed: the mining-speed check runs here.
+  - id: paper-interaction-1.21
+    loader: paper
+    mc: "1.21.1"
+    driver: headless
+    server: { paper: { project: paper, version: "1.21.1", build: latest } }
+    ops: [Tester]
+    world: { ref: regions-world }
+
   # Same row WITH the Bukkit truth agent: the `getBlock` steps then RUN and the
   # placement is confirmed by an authoritative MCTP read as well.
   - id: paper-interaction-agent

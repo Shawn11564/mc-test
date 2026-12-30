@@ -643,7 +643,7 @@ Right-clicks one face of one block **as the player**. This is the world-facing c
 Result `{ "ok": true, "screenChanged": false, "block": { "type": "minecraft:chest" }, "face": "north", "sneak": true, "held": { "type": "minecraft:oak_sign" } }`. `block` is the clicked block as the agent saw it at click time; `screenChanged` reports whether a GUI opened as a side effect. An unloaded/absent position is `-32004 WORLD_NOT_READY` — never a silent success.
 
 #### `world.attackBlock`  *(cap `worldInteraction`)*
-Left-clicks one face of one block. Default is a single **punch** (start-digging then abort — the event a protection/anti-grief SUT reacts to); `breakBlock: true` digs to completion.
+Left-clicks one face of one block. Default is a single **punch** (start-digging then abort — the event a protection/anti-grief SUT reacts to); `breakBlock: true` digs to completion, at the speed the held item gives a player. The headless bot first lets a player who is in the air land (at most 1.5 s), because digging in the air is five times slower.
 ```json
 { "method": "world.attackBlock", "params": { "sessionId": "s_7f3c1a", "pos": { "x": 2, "y": -60, "z": 0 }, "face": "up", "breakBlock": true } }
 ```

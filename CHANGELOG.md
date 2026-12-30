@@ -10,6 +10,12 @@ All notable changes to this project are recorded here. The format is based on
 
 ## [Unreleased]
 
+### 2026-12-30 — the headless bot mines at a player's speed
+- **Fixed**: `attackBlock` with `breakBlock` took 4.6 s for iron ore with an iron pickaxe, or 22.6 s when the bot had just
+  been teleported; a player takes 0.75 s. From Minecraft 1.20.5, minecraft-data gives about 80 ore and metal blocks no
+  pickaxe speed, and mineflayer fixes the five times slower airborne speed when the dig starts. The driver corrects the
+  data and lets the bot land first (at most 1.5 s). Check: `tests/e2e/run-world-interaction.mjs`.
+
 ### 2026-12-29 — reset fixtures for dev sessions
 - **`dev.reset`** (target key): fixtures an in-place reset runs before it compares the probes, so checks that leave plugin
   state behind no longer cost a server restart each. See "Making resets fast" in `docs/DEV_SESSIONS.md`.

@@ -10,18 +10,19 @@
  * SKIPPED (loudly, never silently green) when that jar is absent. No SUT jar is
  * needed at all — the scenario arranges its own world with vanilla commands.
  *
- * The four checks are a positive run, its negative control, a truth-confirmed
- * run, and a capability skip — i.e. it proves the verbs work, that they are not
+ * The five checks are a positive run, its negative control, a truth-confirmed
+ * run, mining at a player's speed, and a capability skip — i.e. it proves the verbs work, that they are not
  * no-ops, that the world really changed, and that a driver without the capability
  * says so instead of pretending.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 const CLI = "packages/runner/dist/cli.js";
 const MATRIX = "tests/e2e/e2e.matrix.yml";
 const POSITIVE = "tests/e2e/world-interaction.mctest.yml";
 const NEGATIVE = "tests/e2e/world-interaction-negative.mctest.yml";
+const MINING = "tests/e2e/mining-speed.mctest.yml";
 const AGENT_JAR = "agents/server-bukkit/build/libs/mc-test-agent-bukkit.jar";
 
 function runCase(stepFile, target) {
@@ -115,7 +116,19 @@ if (existsSync(AGENT_JAR)) {
   console.log(`⚠ SKIP  truth-confirmed case: ${AGENT_JAR} not built (gradle -p agents :server-bukkit:jar)`);
 }
 
-// 4) CAPABILITY SKIP — the pixel/OCR stub advertises no worldInteraction, so the
+// 4) MINING SPEED — iron ore with an iron pickaxe takes a player 0.75 s, also right after a teleport,
+//    when the bot is still in the air. It used to take 4.6 s, or 22.6 s if the bot hadn't landed yet.
+{
+  const run = runCase(MINING, "paper-interaction-1.21");
+  const digs = run.exit === 0
+    ? (readFileSync("mc-test-report/results.json", "utf8").match(/\{[^{}]*attackBlock[^{}]*\}/g) ?? []).map((s) => JSON.parse(s).ms)
+    : [];
+  const fast = digs.length === 3 && digs.every((ms) => ms < 2500);
+  results.push(check(`mining: three ores right after a teleport, each under 2.5 s (took ${digs.join(", ")} ms)`, run, 0, ["PASSED ("], ["FAILED ("]) && fast);
+  if (!fast) console.log("✗ FAIL  mining speed");
+}
+
+// 5) CAPABILITY SKIP — the pixel/OCR stub advertises no worldInteraction, so the
 //    scenario is skipped with a machine-readable reason and nothing is booted.
 results.push(
   check(

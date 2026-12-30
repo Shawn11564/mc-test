@@ -218,6 +218,23 @@ export async function useBlock(
 }
 
 /**
+ * Give ore and metal blocks their tool speeds back. From 1.20.5 minecraft-data files them (about 80
+ * blocks, all mined with a pickaxe) under `incorrect_for_*_tool`, whose table lists other tools, so
+ * mineflayer mined iron ore in 4.6 s where a player with an iron pickaxe takes 0.75 s.
+ */
+export function fixToolSpeeds(registry: { materials?: Record<string, Record<string, number>> }): void {
+  const materials = registry.materials ?? {};
+  const pickaxe = materials["mineable/pickaxe"];
+  if (!pickaxe) return;
+  for (const name of Object.keys(materials)) {
+    if (name.startsWith("incorrect_for_")) materials[name] = pickaxe;
+  }
+}
+
+/** A fall this long is about 10 blocks. */
+const LANDING_MS = 1500;
+
+/**
  * Left-click a block face. Default is one PUNCH (start digging, then abort) —
  * the primitive a protection SUT reacts to. `breakBlock` digs to completion.
  * NOTE: in creative mode a punch breaks instantly; that is vanilla behavior.
@@ -234,6 +251,10 @@ export async function attackBlock(
   const digFace = new Vec3(fv.x, fv.y, fv.z);
 
   if (opts.breakBlock === true) {
+    // Digging in the air takes five times as long, and mineflayer decides that once, at the start. A
+    // teleport leaves the bot in the air for a moment even when it doesn't fall. In water it never lands.
+    const landBy = Date.now() + LANDING_MS;
+    while (!bot.entity.onGround && Date.now() < landBy) await sleep(20);
     await bot.dig(block as never, true, digFace as never);
   } else {
     const digging = bot.dig(block as never, true, digFace as never);

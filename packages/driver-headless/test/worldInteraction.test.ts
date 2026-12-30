@@ -4,7 +4,9 @@
  * method must be DISPATCHED (a `WORLD_NOT_READY` before join, never a
  * `METHOD_NOT_SUPPORTED`, which would mean the method was never routed at all).
  */
+import { createRequire } from "node:module";
 import { describe, it, expect, afterAll } from "vitest";
+import { Vec3 } from "vec3";
 import WebSocket from "ws";
 import { MCTP_ERROR_CODES, REQUEST_SCHEMAS } from "@mc-test/protocol";
 import Ajv from "ajv";
@@ -12,8 +14,10 @@ import { HeadlessDriver } from "../src/HeadlessDriver.js";
 import {
   FACE_NUMBERS,
   FACE_VECTORS,
+  attackBlock,
   controlsToHold,
   faceCursor,
+  fixToolSpeeds,
   normalizeItemId,
   toBlock,
   toHeldItem,
@@ -42,6 +46,52 @@ describe("face geometry", () => {
         expect(v).toBeLessThanOrEqual(1);
       }
     }
+  });
+});
+
+describe("mining", () => {
+  // The packages mineflayer itself computes a dig time with.
+  const cjs = createRequire(createRequire(import.meta.url).resolve("mineflayer"));
+  const digMs = (version: string, blockName: string, tool: string, airborne = false): number => {
+    const registry = cjs("prismarine-registry")(version);
+    fixToolSpeeds(registry);
+    const block = cjs("prismarine-block")(registry).fromStateId(registry.blocksByName[blockName].defaultState, 0);
+    return block.digTime(registry.itemsByName[tool].id, false, false, airborne, [], {});
+  };
+
+  it.each(["1.20.4", "1.20.6", "1.21.1", "1.21.4", "1.21.11"])("%s: a pickaxe mines ore at a pickaxe's speed", (version) => {
+    expect(digMs(version, "iron_ore", "iron_pickaxe")).toBe(750);
+    expect(digMs(version, "obsidian", "diamond_pickaxe")).toBe(9400);
+    // The wrong tool stays slow, and blocks whose data was right don't change.
+    expect(digMs(version, "iron_ore", "wooden_shovel")).toBe(15000);
+    expect(digMs(version, "stone", "iron_pickaxe")).toBe(400);
+  });
+
+  /** A bot that lands `landsAfterMs` from now, and notes where it was when it began to dig. */
+  const fakeBot = (landsAfterMs: number) => {
+    const start = Date.now();
+    const dug: Array<{ onGround: boolean; after: number }> = [];
+    const entity = { get onGround() { return Date.now() - start >= landsAfterMs; } };
+    const bot = {
+      entity,
+      blockAt: (position: Vec3) => ({ name: dug.length ? "air" : "iron_ore", position }),
+      dig: async () => void dug.push({ onGround: entity.onGround, after: Date.now() - start }),
+    };
+    return { bot: bot as never, dug };
+  };
+  const dig = { pos: { x: 2, y: 150, z: 0 }, breakBlock: true };
+
+  it("lets a bot that was just teleported land before it digs, which is five times faster", async () => {
+    const { bot, dug } = fakeBot(120);
+    expect(await attackBlock(bot, dig)).toMatchObject({ broken: true });
+    expect(dug).toEqual([{ onGround: true, after: expect.any(Number) }]);
+  });
+
+  it("digs anyway when the bot never lands, as in water", async () => {
+    const { bot, dug } = fakeBot(60_000);
+    await attackBlock(bot, dig);
+    expect(dug[0]!.onGround).toBe(false);
+    expect(dug[0]!.after).toBeLessThan(2500);
   });
 });
 
